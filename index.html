@@ -1,0 +1,2226 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>K-Food DB | Brics India Trade Pvt. Ltd.</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+  <style>
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{font-family:'Segoe UI',Arial,sans-serif;background:#f0f2f5}
+    ::-webkit-scrollbar{width:7px;height:7px}
+    ::-webkit-scrollbar-thumb{background:#888;border-radius:4px}
+    select,input,button{font-family:inherit}
+    table{border-collapse:collapse}
+    .top-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+    .data-table{min-width:1420px}
+    .summary-strip{display:grid;grid-template-columns:repeat(4,minmax(140px,1fr));gap:10px;padding:12px 16px 2px}
+    .summary-card{background:#fff;border:1px solid #e4e8ee;border-radius:10px;padding:12px 14px;box-shadow:0 2px 8px rgba(10,35,66,.06)}
+    .summary-label{font-size:11px;color:#7a8491;font-weight:700;text-transform:uppercase;letter-spacing:.4px}
+    .summary-value{font-size:22px;color:#0a2342;font-weight:800;margin-top:4px}
+    .filter-reset{padding:8px 12px;border:1px solid #d7dce3;border-radius:8px;background:#fff;color:#54606d;font-weight:700;cursor:pointer}
+    @media(max-width:900px){
+      .top-header{height:auto!important;padding:10px 12px!important}
+      .top-actions{justify-content:flex-start}
+      .top-actions button{font-size:11px!important;padding:7px 9px!important}
+      .filter-bar{padding:8px 10px!important}
+      .filter-bar input{min-width:180px!important;flex:1}
+      .summary-strip{grid-template-columns:repeat(2,1fr);padding:10px}
+    }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script>window._apiBase="/kfooddb/api.php";</script>
+<script type="text/babel">
+const {useState,useEffect,useMemo,useRef} = React;
+
+const API = window._apiBase||"/kfooddb/api.php";
+const TIER_KEYS = ['a','b','c','d','e','f'];
+const DEFAULT_TIER_CONFIG = {
+  a:{label:"Price A",desc:"Distributor"},
+  b:{label:"Price B",desc:"Wholesale"},
+  c:{label:"Price C",desc:"Semi-Wholesale"},
+  d:{label:"Price D",desc:"Retail Large"},
+  e:{label:"Price E",desc:"Retail Small"},
+  f:{label:"Price F / MRP",desc:"Consumer"}
+};
+// 3단계 권한 체계: PM(전체) > MANAGER(추가/수정, 삭제는 PM승인) > STAFF·CUSTOMER(조회전용)
+const ROLES = {
+  PM:       {label:"PM",       color:"#c41e3a",bg:"#fff0f3",tier:3,desc:"모든 권한 (승인 포함)"},
+  MANAGER:  {label:"MANAGER",  color:"#0a2342",bg:"#e8f0fe",tier:2,desc:"추가·수정 / 삭제는 PM승인 필요"},
+  STAFF:    {label:"STAFF",    color:"#37474f",bg:"#eceff1",tier:1,desc:"조회 전용 (전체 단가)"},
+  CUSTOMER: {label:"CUSTOMER", color:"#880e4f",bg:"#fce4ec",tier:1,desc:"조회 전용 (소비자가만)"},
+};
+const isPM=r=>r==="PM";
+const isMgr=r=>r==="PM"||r==="MANAGER";
+const isReview=r=>r==="STAFF"||r==="CUSTOMER";
+const fmtINR=v=>v!=null&&v!==''&&!isNaN(v)?"₹"+Number(v).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2}):"-";
+const num=v=>isNaN(parseFloat(v))?0:parseFloat(v);
+const isDeleted=p=>String(p?._deleted??"0")==="1";
+const isStaff=p=>Boolean(p?._staff);
+const syncLabel=p=>p?.sync_status==="synced"?["Synced","#e8f5e9","#2e7d32"]:p?.sync_status==="archived_ecount"?["Archived","#ffebee","#c62828"]:p?.sync_status==="pending_push"?["Website only","#fff3e0","#e65100"]:["Not synced","#f5f5f5","#666"];
+
+// ── 1회성 데이터 이관: 과거 CSV 업로드 당시 Manufacturer 칸에 들어간 "카테고리" 값을
+// 새 category 필드로 옮기고 manufacturer는 별도 입력을 위해 비워준다. 이미 이관된
+// 상품(_catMigrated)이나 카테고리가 이미 지정된 상품은 건드리지 않아 향후 실제로
+// 입력하는 제조사 값이 다시 지워지는 일이 없도록 한다.
+function migrateCategoryData(list){
+  let changed=false;
+  const data=list.map(p=>{
+    if(p._staff||p._catMigrated) return p;
+    if(!p.category&&p.manufacturer){
+      changed=true;
+      return {...p, category:p.manufacturer, manufacturer:"", _catMigrated:true};
+    }
+    return {...p, _catMigrated:true};
+  });
+  return {changed, data};
+}
+
+const SK={
+  products:"kfooddb_products_v7",
+  customFields:"kfooddb_custom_fields_v7",
+  tierConfig:"kfooddb_tier_config_v7",
+  gradeMap:"kfooddb_grade_map_v7",
+  roleViews:"kfooddb_role_views_v7",
+};
+const DEFAULT_ROLE_VIEWS={PM:["code","category","manufacturer","description","spec","supplier","india_hs","units","stock","gst_pct","cost_price","price_a","price_b","price_c","price_d","price_e","price_f","status"],MANAGER:["code","category","manufacturer","description","spec","supplier","india_hs","units","stock","gst_pct","price_a","price_b","price_c","price_d","price_e","price_f","status"],STAFF:["code","category","manufacturer","description","spec","supplier","india_hs","units","stock","gst_pct","price_a","price_b","price_c","price_d","price_e","price_f","status"],CUSTOMER:["code","category","description","spec","units","stock","price_f","status"]};
+const BUTTON_OPTIONS=[["add","Add Product"],["price_change","Price Change Summary"],["shipping","Shipping List"],["export","Export"],["import","Import"],["ecount","ECOUNT"],["supply_plan","Supply Plan"]];
+const DEFAULT_BUTTON_PERMISSIONS={PM:BUTTON_OPTIONS.map(x=>x[0]),MANAGER:["add","price_change","shipping"],STAFF:[],CUSTOMER:[]};
+
+async function apiCall(action,body={}){
+  try{
+    const r=await fetch(API+"?action="+action,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    return await r.json();
+  }catch(e){return {success:false,error:e.message};}
+}
+
+// ── Login ────────────────────────────────────────────
+function LoginModal({onLogin}){
+  const [pin,setPin]=useState("");
+  const [err,setErr]=useState("");
+  const tryLogin=async()=>{
+    const result=await apiCall("verify_pin",{pin:pin.trim()});
+    if(result.success&&ROLES[result.role])onLogin(result.role);
+    else{setErr("PIN이 올바르지 않습니다");setPin("");}
+  };
+  return (
+    <div style={{minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",
+      background:"linear-gradient(135deg,#0a2342 0%,#c41e3a 100%)"}}>
+      <div style={{background:"#fff",borderRadius:18,padding:40,width:360,boxShadow:"0 24px 80px rgba(0,0,0,0.4)"}}>
+        <div style={{textAlign:"center",marginBottom:28}}>
+          <div style={{fontSize:36,marginBottom:8}}>🇰🇷</div>
+          <div style={{fontSize:22,fontWeight:800,color:"#0a2342"}}>K-Food DB</div>
+          <div style={{fontSize:12,color:"#888",marginTop:4}}>Brics India Trade Pvt. Ltd.</div>
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:20}}>
+          {Object.entries(ROLES).map(([k,r])=>(
+            <div key={k}
+              style={{padding:"10px 8px",background:r.bg,border:"1.5px solid "+r.color,borderRadius:8,
+                textAlign:"center"}}>
+              <div style={{fontSize:12,fontWeight:700,color:r.color}}>{r.label}</div>
+            </div>
+          ))}
+        </div>
+        <input type="password" value={pin} onChange={e=>{setPin(e.target.value);setErr("");}}
+          onKeyDown={e=>e.key==="Enter"&&tryLogin()} placeholder="PIN 입력" autoFocus maxLength={4}
+          style={{width:"100%",padding:"12px",border:"2px solid #ddd",borderRadius:9,fontSize:22,
+            letterSpacing:8,textAlign:"center",outline:"none",boxSizing:"border-box",marginBottom:8}} />
+        {err&&<div style={{color:"#e53935",fontSize:12,textAlign:"center",marginBottom:8}}>{err}</div>}
+        <button onClick={tryLogin}
+          style={{width:"100%",padding:13,background:"#c41e3a",color:"#fff",border:"none",
+            borderRadius:9,fontSize:15,fontWeight:700,cursor:"pointer"}}>
+          🔓 로그인
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ── Product Form ─────────────────────────────────────
+function ProductModal({product,mode,role,tierConfig,customFields,onSave,onClose}){
+  const empty={code:"",manufacturer:"",description:"",spec:"",supplier:"",india_hs:"",units:"",
+    stock:"",cost_price:0,price_a:0,price_b:0,price_c:0,price_d:0,price_e:0,price_f:0,gst_pct:0.05,status:"active"};
+  const [form,setForm]=useState(product?{...product}:{...empty});
+  const set=(k,v)=>setForm(p=>({...p,[k]:v}));
+  const save=()=>{
+    if(!form.code.trim()){alert("Product Code를 입력하세요");return;}
+    const saved={...form};
+    TIER_KEYS.forEach(t=>{saved["price_"+t]=num(saved["price_"+t]);});
+    saved.cost_price=num(saved.cost_price);
+    saved.gst_pct=num(saved.gst_pct);
+    customFields.filter(f=>f.type==="number").forEach(f=>{saved[f.key]=saved[f.key]===""?"":num(saved[f.key]);});
+    onSave(saved);
+  };
+  const inp=(key,label,type="text")=>(
+    <div>
+      <label style={{fontSize:11,fontWeight:700,color:"#555",display:"block",marginBottom:3}}>{label}</label>
+      <input type={type} value={form[key]||""} onChange={e=>set(key,e.target.value)}
+        style={{width:"100%",padding:"9px 11px",border:"1.5px solid #ccc",borderRadius:7,fontSize:13,boxSizing:"border-box",outline:"none"}}/>
+    </div>
+  );
+  return (
+    <div style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.65)",zIndex:1200,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <div style={{background:"#fff",borderRadius:14,width:"95%",maxWidth:760,maxHeight:"92vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,0.4)"}}>
+        <div style={{background:"linear-gradient(135deg,#0a2342,#1a3a5c)",padding:"18px 24px",display:"flex",justifyContent:"space-between",alignItems:"center",borderRadius:"14px 14px 0 0"}}>
+          <div style={{color:"#fff",fontSize:17,fontWeight:700}}>{mode==="edit"?"✏️ 상품 수정":"➕ 상품 추가"}</div>
+          <button onClick={onClose} style={{background:"rgba(255,255,255,0.15)",border:"none",color:"#fff",fontSize:18,borderRadius:8,width:34,height:34,cursor:"pointer",fontWeight:700}}>✕</button>
+        </div>
+        <div style={{padding:24}}>
+          <div style={{fontSize:12,fontWeight:800,color:"#888",marginBottom:12,letterSpacing:1}}>📦 기본 정보</div>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12,marginBottom:20}}>
+            {inp("code","Product Code *")}
+            {inp("category","Category")}
+            <div style={{gridColumn:"1/-1"}}>{inp("description","Product Name")}</div>
+            {inp("manufacturer","Manufacturer")} {inp("spec","Spec")}
+            {inp("supplier","Supplier")}
+            {inp("india_hs","HS Code")} {inp("units","Units/Box")}
+            {inp("stock","Stock")}
+            <div>
+              <label style={{fontSize:11,fontWeight:700,color:"#555",display:"block",marginBottom:3}}>GST%</label>
+              <select value={form.gst_pct} onChange={e=>set("gst_pct",parseFloat(e.target.value))}
+                style={{width:"100%",padding:"9px 11px",border:"1.5px solid #ccc",borderRadius:7,fontSize:13,background:"#fff"}}>
+                <option value={0}>0%</option><option value={0.05}>5%</option>
+                <option value={0.12}>12%</option><option value={0.18}>18%</option>
+              </select>
+            </div>
+            <div>
+              <label style={{fontSize:11,fontWeight:700,color:"#555",display:"block",marginBottom:3}}>Status</label>
+              <select value={form.status} onChange={e=>set("status",e.target.value)}
+                style={{width:"100%",padding:"9px 11px",border:"1.5px solid #ccc",borderRadius:7,fontSize:13,background:"#fff"}}>
+                <option value="active">Active</option><option value="stop">Stop</option><option value="close">Close</option>
+              </select>
+            </div>
+          </div>
+          {customFields.length>0&&(
+            <>
+              <div style={{fontSize:12,fontWeight:800,color:"#888",marginBottom:12,letterSpacing:1,paddingTop:16,borderTop:"2px solid #f0f0f0"}}>🧩 CUSTOM COLUMNS</div>
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12,marginBottom:20}}>
+                {customFields.map(f=><div key={f.key}>
+                  <label style={{fontSize:11,fontWeight:700,color:"#555",display:"block",marginBottom:3}}>{f.label}</label>
+                  <input type={f.type||"text"} value={form[f.key]??""} onChange={e=>set(f.key,e.target.value)}
+                    style={{width:"100%",padding:"9px 11px",border:"1.5px solid #ccc",borderRadius:7,fontSize:13,boxSizing:"border-box",outline:"none"}}/>
+                </div>)}
+              </div>
+            </>
+          )}
+          {isMgr(role)&&(
+            <>
+              <div style={{fontSize:12,fontWeight:800,color:"#888",marginBottom:12,letterSpacing:1,paddingTop:16,borderTop:"2px solid #f0f0f0"}}>💰 가격 설정</div>
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:12,marginBottom:20}}>
+                {isMgr(role)&&(
+                  <div style={{gridColumn:"1/-1",background:"#fff3e0",borderRadius:8,padding:"12px 14px",border:"1.5px solid #ffe0b2"}}>
+                    <label style={{fontSize:11,fontWeight:800,color:"#e65100",display:"block",marginBottom:4}}>🔒 Cost Price (PM·MANAGER only)</label>
+                    <input type="number" value={form.cost_price||0} onChange={e=>set("cost_price",e.target.value)}
+                      style={{width:"100%",padding:"9px 11px",border:"1.5px solid #ffcc02",borderRadius:7,fontSize:13,boxSizing:"border-box",outline:"none",background:"#fffde7"}}/>
+                  </div>
+                )}
+                {TIER_KEYS.map(t=>(
+                  <div key={t}>
+                    <label style={{fontSize:11,fontWeight:700,color:"#c41e3a",display:"block",marginBottom:3}}>
+                      {tierConfig[t]?.label||"Price "+t.toUpperCase()} ₹
+                    </label>
+                    <div style={{fontSize:10,color:"#888",marginBottom:4}}>{tierConfig[t]?.desc}</div>
+                    <input type="number" value={form["price_"+t]||0} onChange={e=>set("price_"+t,e.target.value)}
+                      style={{width:"100%",padding:"9px 11px",border:"1.5px solid #ffcdd2",borderRadius:7,fontSize:13,boxSizing:"border-box",outline:"none"}}/>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+          <div style={{display:"flex",gap:10,justifyContent:"flex-end",paddingTop:16,borderTop:"2px solid #f0f0f0"}}>
+            <button onClick={onClose} style={{padding:"11px 24px",border:"1.5px solid #ccc",borderRadius:8,background:"#fff",cursor:"pointer",fontSize:14}}>Cancel</button>
+            <button onClick={save} style={{padding:"11px 28px",background:"#c41e3a",color:"#fff",border:"none",borderRadius:8,cursor:"pointer",fontWeight:700,fontSize:14}}>
+              {mode==="edit"?"✅ 저장":"➕ 추가"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function CustomColumnsModal({fields,mode,onSave,onClose}){
+  const [list,setList]=useState(fields||[]);
+  const [selectedKeys,setSelectedKeys]=useState(new Set());
+  const [label,setLabel]=useState("");
+  const [type,setType]=useState("text");
+  const add=()=>{
+    const clean=label.trim();
+    if(!clean)return;
+    const base=clean.toLowerCase().replace(/[^a-z0-9]+/g,"_").replace(/^_|_$/g,"").slice(0,42);
+    const key=base||("custom_"+Date.now());
+    if(list.some(f=>f.key===key)){alert("This column already exists");return;}
+    setList([...list,{key,label:clean,type}]);setLabel("");setType("text");
+  };
+  const move=(index,direction)=>{
+    const target=index+direction;
+    if(target<0||target>=list.length)return;
+    const next=[...list];[next[index],next[target]]=[next[target],next[index]];setList(next);
+  };
+  return <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,.65)",zIndex:1600,display:"flex",alignItems:"center",justifyContent:"center"}}>
+    <div style={{background:"#fff",borderRadius:14,padding:24,width:560,maxWidth:"94vw",maxHeight:"88vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,.4)"}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}><h3 style={{margin:0,color:"#0a2342"}}>{mode==="add"?"＋ Add Column":"− Remove Column"}</h3><button onClick={onClose} style={{border:0,background:"none",fontSize:22,cursor:"pointer"}}>✕</button></div>
+      <div style={{fontSize:12,color:"#666",marginBottom:16}}>{mode==="add"?"Add a new custom column to the product table.":"Select a column to remove. Its existing product data will also be deleted."}</div>
+      {mode==="add"&&<div style={{display:"flex",gap:7,marginBottom:16}}><input value={label} onChange={e=>setLabel(e.target.value)} onKeyDown={e=>e.key==="Enter"&&add()} placeholder="Column name, e.g. Brand" style={{flex:1,padding:9,border:"1.5px solid #ccc",borderRadius:7}}/><select value={type} onChange={e=>setType(e.target.value)} style={{padding:9,border:"1.5px solid #ccc",borderRadius:7}}><option value="text">Text</option><option value="number">Number</option><option value="date">Date</option></select><button onClick={add} style={{padding:"9px 14px",background:"#27ae60",color:"#fff",border:0,borderRadius:7,fontWeight:700}}>＋ Add</button></div>}
+      {list.length===0?<div style={{padding:18,textAlign:"center",background:"#f7f9fb",color:"#888",borderRadius:8}}>No custom columns yet.</div>:<div>{list.map((f,i)=><div key={f.key} style={{display:"flex",alignItems:"center",gap:8,padding:"10px 8px",borderBottom:"1px solid #eee"}}>{mode==="remove"&&<input type="checkbox" checked={selectedKeys.has(f.key)} onChange={e=>setSelectedKeys(prev=>{const n=new Set(prev);if(e.target.checked)n.add(f.key);else n.delete(f.key);return n;})} style={{width:16,height:16,cursor:"pointer"}}/>}<span style={{flex:1,fontWeight:700}}>{f.label}</span><small style={{color:"#888"}}>{f.type}</small><button onClick={()=>move(i,-1)} disabled={i===0} title="Move left" style={{border:0,background:"#eef2f7",borderRadius:4,cursor:i===0?"not-allowed":"pointer",opacity:(i===0)?0.4:1}}>◀</button><button onClick={()=>move(i,1)} disabled={i===list.length-1} title="Move right" style={{border:0,background:"#eef2f7",borderRadius:4,cursor:i===list.length-1?"not-allowed":"pointer",opacity:(i===list.length-1)?0.4:1}}>▶</button></div>)}</div>}
+      <div style={{display:"flex",justifyContent:"flex-end",gap:8,marginTop:20}}><button onClick={onClose} style={{padding:"9px 18px",background:"#fff",border:"1px solid #ccc",borderRadius:7}}>Cancel</button><button disabled={mode==="remove"&&selectedKeys.size===0} onClick={()=>onSave(mode==="remove"?list.filter(f=>!selectedKeys.has(f.key)):list)} style={{padding:"9px 20px",background:mode==="add"?"#1565c0":"#d32f2f",color:"#fff",border:0,borderRadius:7,fontWeight:700,opacity:(mode==="remove"&&selectedKeys.size===0)?0.55:1,cursor:(mode==="remove"&&selectedKeys.size===0)?"not-allowed":"pointer"}}>{mode==="add"?"Save Column":"Remove Selected Columns"}</button></div>
+    </div>
+  </div>;
+}
+
+function ExportColumnsModal({columns,onExport,onClose}){
+  const [selected,setSelected]=useState(()=>new Set(columns.map(c=>c.key)));
+  const toggle=(key)=>setSelected(prev=>{const n=new Set(prev);if(n.has(key))n.delete(key);else n.add(key);return n;});
+  return <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,.65)",zIndex:1600,display:"flex",alignItems:"center",justifyContent:"center"}}>
+    <div style={{background:"#fff",borderRadius:14,padding:24,width:560,maxWidth:"94vw",maxHeight:"88vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,.4)"}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}><h3 style={{margin:0,color:"#0a2342"}}>📥 Select Export Columns</h3><button onClick={onClose} style={{border:0,background:"none",fontSize:22,cursor:"pointer"}}>✕</button></div>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12,fontSize:12,color:"#666"}}><span>{selected.size} of {columns.length} columns selected</span><button onClick={()=>setSelected(selected.size===columns.length?new Set():new Set(columns.map(c=>c.key)))} style={{border:0,background:"none",color:"#1565c0",fontWeight:700,cursor:"pointer"}}>{selected.size===columns.length?"Clear All":"Select All"}</button></div>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:6,background:"#f7f9fb",padding:12,borderRadius:8}}>{columns.map(c=><label key={c.key} style={{display:"flex",alignItems:"center",gap:8,padding:"8px 6px",background:"#fff",borderRadius:6,cursor:"pointer",fontSize:13}}><input type="checkbox" checked={selected.has(c.key)} onChange={()=>toggle(c.key)}/>{c.label}</label>)}</div>
+      <div style={{display:"flex",justifyContent:"flex-end",gap:8,marginTop:18}}><button onClick={onClose} style={{padding:"9px 18px",background:"#fff",border:"1px solid #ccc",borderRadius:7}}>Cancel</button><button disabled={!selected.size} onClick={()=>onExport([...selected])} style={{padding:"9px 20px",background:"#1565c0",color:"#fff",border:0,borderRadius:7,fontWeight:700,opacity:selected.size?1:0.5}}>Export Selected</button></div>
+    </div>
+  </div>;
+}
+
+// ── Price Tier Modal ─────────────────────────────────
+const VISIBILITY_FIELDS=[["code","Code"],["category","Category"],["manufacturer","Manufacturer"],["description","Product Name"],["spec","Spec"],["supplier","Supplier"],["india_hs","HS Code"],["units","Units"],["stock","Stock"],["gst_pct","GST%"],["cost_price","Cost Price"],["price_a","Price A"],["price_b","Price B"],["price_c","Price C"],["price_d","Price D"],["price_e","Price E"],["price_f","Price F / MRP"],["status","Status"]];
+function FieldVisibilityModal({views,customFields,onSave,onClose}){
+  const [active,setActive]=useState("MANAGER");
+  const options=[...VISIBILITY_FIELDS,...(customFields||[]).map(f=>[f.key,f.label])];
+  const [draft,setDraft]=useState(()=>JSON.parse(JSON.stringify(views)));
+  const toggle=key=>setDraft(p=>({...p,[active]:(p[active]||[]).includes(key)?p[active].filter(x=>x!==key):[...(p[active]||[]),key]}));
+  return <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,.65)",zIndex:1700,display:"flex",alignItems:"center",justifyContent:"center"}}><div style={{background:"#fff",borderRadius:14,padding:24,width:720,maxWidth:"94vw",maxHeight:"90vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,.4)"}}>
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}><h3 style={{margin:0,color:"#0a2342"}}>👁 Field Visibility</h3><button onClick={onClose} style={{border:0,background:"none",fontSize:22,cursor:"pointer"}}>✕</button></div>
+    <div style={{fontSize:12,color:"#777",marginBottom:16}}>PM controls which fields each role can see. PM always has full access.</div>
+    <div style={{display:"flex",gap:6,marginBottom:14}}>{["MANAGER","STAFF","CUSTOMER"].map(r=><button key={r} onClick={()=>setActive(r)} style={{padding:"8px 14px",border:0,borderRadius:7,cursor:"pointer",fontWeight:700,background:active===r?"#1565c0":"#eef2f7",color:active===r?"#fff":"#334"}}>{r}</button>)}</div>
+    <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:7,background:"#f7f9fb",padding:12,borderRadius:8}}>{options.map(([key,label])=><label key={key} style={{display:"flex",alignItems:"center",gap:8,padding:"9px 8px",background:"#fff",borderRadius:6,fontSize:13,cursor:"pointer"}}><input type="checkbox" checked={(draft[active]||[]).includes(key)} onChange={()=>toggle(key)}/>{label}</label>)}</div>
+    <div style={{display:"flex",justifyContent:"flex-end",gap:8,marginTop:18}}><button onClick={onClose} style={{padding:"9px 18px",border:"1px solid #ccc",borderRadius:7,background:"#fff",cursor:"pointer"}}>Cancel</button><button onClick={()=>onSave(draft)} style={{padding:"9px 20px",border:0,borderRadius:7,background:"#1565c0",color:"#fff",fontWeight:700,cursor:"pointer"}}>Save Visibility</button></div>
+  </div></div>;
+}
+function ButtonPermissionsModal({permissions,onSave,onClose}){
+  const [active,setActive]=useState("MANAGER");
+  const [draft,setDraft]=useState(()=>JSON.parse(JSON.stringify(permissions)));
+  const toggle=key=>setDraft(p=>({...p,[active]:(p[active]||[]).includes(key)?p[active].filter(x=>x!==key):[...(p[active]||[]),key]}));
+  return <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,.65)",zIndex:1700,display:"flex",alignItems:"center",justifyContent:"center"}}><div style={{background:"#fff",borderRadius:14,padding:24,width:620,maxWidth:"94vw",boxShadow:"0 20px 60px rgba(0,0,0,.4)"}}>
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}><h3 style={{margin:0,color:"#0a2342"}}>🔐 Button Permissions</h3><button onClick={onClose} style={{border:0,background:"none",fontSize:22,cursor:"pointer"}}>✕</button></div>
+    <div style={{fontSize:12,color:"#777",marginBottom:16}}>PM controls which top-bar buttons Manager, Staff and Customer can use.</div>
+    <div style={{display:"flex",gap:6,marginBottom:14}}>{["MANAGER","STAFF","CUSTOMER"].map(r=><button key={r} onClick={()=>setActive(r)} style={{padding:"8px 14px",border:0,borderRadius:7,cursor:"pointer",fontWeight:700,background:active===r?"#1565c0":"#eef2f7",color:active===r?"#fff":"#334"}}>{r}</button>)}</div>
+    <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:7,background:"#f7f9fb",padding:12,borderRadius:8}}>{BUTTON_OPTIONS.map(([key,label])=><label key={key} style={{display:"flex",alignItems:"center",gap:8,padding:"10px 8px",background:"#fff",borderRadius:6,fontSize:13,cursor:"pointer"}}><input type="checkbox" checked={(draft[active]||[]).includes(key)} onChange={()=>toggle(key)}/>{label}</label>)}</div>
+    <div style={{display:"flex",justifyContent:"flex-end",gap:8,marginTop:18}}><button onClick={onClose} style={{padding:"9px 18px",border:"1px solid #ccc",borderRadius:7,background:"#fff"}}>Cancel</button><button onClick={()=>onSave(draft)} style={{padding:"9px 20px",border:0,borderRadius:7,background:"#1565c0",color:"#fff",fontWeight:700}}>Save Permissions</button></div>
+  </div></div>;
+}
+
+function PriceTierModal({tierConfig,gradeMap,onSave,onClose}){
+  const [tc,setTc]=useState(JSON.parse(JSON.stringify(tierConfig)));
+  const [gm,setGm]=useState({...gradeMap});
+  return (
+    <div style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.6)",zIndex:1400,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <div style={{background:"#fff",borderRadius:14,padding:28,width:640,maxWidth:"96vw",maxHeight:"90vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,0.4)"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:20}}>
+          <h3 style={{margin:0,color:"#0a2342",fontSize:17}}>💰 Price Tier & Grade 관리</h3>
+          <button onClick={onClose} style={{border:"none",background:"none",fontSize:22,cursor:"pointer"}}>✕</button>
+        </div>
+        <div style={{marginBottom:20}}>
+          <div style={{fontSize:12,fontWeight:800,color:"#888",marginBottom:10}}>가격 Tier 이름 설정</div>
+          <table style={{width:"100%",borderCollapse:"collapse"}}>
+            <thead><tr style={{background:"#f5f5f5"}}>
+              <th style={{padding:"8px 12px",textAlign:"left",fontSize:12}}>Tier</th>
+              <th style={{padding:"8px 12px",textAlign:"left",fontSize:12}}>표시명</th>
+              <th style={{padding:"8px 12px",textAlign:"left",fontSize:12}}>설명</th>
+            </tr></thead>
+            <tbody>{TIER_KEYS.map(t=>(
+              <tr key={t} style={{borderBottom:"1px solid #eee"}}>
+                <td style={{padding:"8px 12px",fontWeight:700,color:"#c41e3a"}}>Price {t.toUpperCase()}</td>
+                <td style={{padding:"6px 8px"}}>
+                  <input value={tc[t]?.label||""} onChange={e=>setTc(p=>({...p,[t]:{...p[t],label:e.target.value}}))}
+                    style={{width:"100%",padding:"7px 10px",border:"1.5px solid #ddd",borderRadius:6,fontSize:13,outline:"none"}}/>
+                </td>
+                <td style={{padding:"6px 8px"}}>
+                  <input value={tc[t]?.desc||""} onChange={e=>setTc(p=>({...p,[t]:{...p[t],desc:e.target.value}}))}
+                    style={{width:"100%",padding:"7px 10px",border:"1.5px solid #ddd",borderRadius:6,fontSize:13,outline:"none"}}/>
+                </td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+        <div style={{marginBottom:20}}>
+          <div style={{fontSize:12,fontWeight:800,color:"#888",marginBottom:10}}>CUSTOMER 로그인이 보게 될 가격</div>
+          <table style={{width:"100%",borderCollapse:"collapse"}}>
+            <thead><tr style={{background:"#eee"}}>
+              <th style={{padding:"8px 12px",textAlign:"left",fontSize:12}}>역할</th>
+              <th style={{padding:"8px 12px",textAlign:"left",fontSize:12}}>적용 가격</th>
+            </tr></thead>
+            <tbody>
+              <tr style={{borderBottom:"1px solid #eee"}}>
+                <td style={{padding:"8px 12px",fontWeight:700,color:ROLES.CUSTOMER.color}}>{ROLES.CUSTOMER.label}</td>
+                <td style={{padding:"6px 8px"}}>
+                  <select value={gm.CUSTOMER||'f'} onChange={e=>setGm(p=>({...p,CUSTOMER:e.target.value}))}
+                    style={{padding:"7px 10px",border:"1.5px solid #ddd",borderRadius:6,fontSize:13,background:"#fff"}}>
+                    {TIER_KEYS.map(t=><option key={t} value={t}>{tc[t]?.label||"Price "+t.toUpperCase()}</option>)}
+                  </select>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div style={{fontSize:11,color:"#999",marginTop:6}}>STAFF는 전체 Tier를 조회 전용으로 볼 수 있습니다.</div>
+        </div>
+        <div style={{display:"flex",gap:10,justifyContent:"flex-end"}}>
+          <button onClick={onClose} style={{padding:"10px 20px",border:"1.5px solid #ccc",borderRadius:7,background:"#fff",cursor:"pointer"}}>Cancel</button>
+          <button onClick={()=>{onSave(tc,gm);onClose();}} style={{padding:"10px 24px",background:"#c41e3a",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700}}>✅ 저장</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── ecount Sync Modal ────────────────────────────────
+function EcountModal({onClose,onProductsRefresh}){
+  const [config,setConfig]=useState(()=>{try{const s=JSON.parse(localStorage.getItem("kfooddb_ecount")||"{}");if(!s.user_id||s.user_id==="BRICSINDIA")s.user_id="BRICSKOREA";if(!s.zone)s.zone="AA";s.environment="live";return s;}catch{return {user_id:"BRICSKOREA",zone:"AA",environment:"live"};}});
+  const [status,setStatus]=useState({});
+  const [loading,setLoading]=useState("");
+  const [tab,setTab]=useState("setup");
+  const [salesData,setSalesData]=useState(null);
+  const [customers,setCustomers]=useState([]);
+  const [csvType,setCsvType]=useState("");
+  const setC=(k,v)=>setConfig(p=>({...p,[k]:v}));
+  const saveConfig=()=>{localStorage.setItem("kfooddb_ecount",JSON.stringify(config));alert("설정 저장 완료!");};
+  const call=async(action,extra={})=>{
+    setLoading(action);
+    const r=await apiCall(action,{company_code:config.company_code||"",user_id:config.user_id||"BRICSKOREA",api_key:config.api_key||"",zone:config.zone||"AA",environment:config.environment||"live",...extra});
+    setStatus(p=>({...p,[action]:r}));
+    if(r.success && ["ecount_sync_products","ecount_sync_stock","ecount_sync_prices"].includes(action) && onProductsRefresh){
+      await onProductsRefresh();
+    }
+    if(r.success && action==="ecount_sync_customers"){
+      const loaded=await apiCall("get_customers");
+      if(loaded.success)setCustomers(loaded.data||[]);
+    }
+    if(r.success && action==="ecount_sync_sales"){
+      const loaded=await apiCall("get_sales_summary",{period:"all"});
+      if(loaded.success)setSalesData(loaded);
+    }
+    setLoading("");
+    return r;
+  };
+  const importCsv=async(type,rows)=>{
+    const r=await call("import_"+type+"_csv",{rows});
+    if(!r.success){alert("❌ "+(r.error||"Import failed"));return;}
+    if(type==="customers"){
+      const loaded=await call("get_customers");
+      if(loaded.success)setCustomers(loaded.data||[]);
+    }
+    if(type==="sales"){
+      const loaded=await call("get_sales_summary",{period:"all"});
+      if(loaded.success)setSalesData(loaded);
+    }
+    alert("✅ "+r.message+" ("+(r.imported||0)+" imported"+(r.skipped?", "+r.skipped+" skipped":"")+") Data is saved in this website's database.");
+  };
+  const tabs=[{k:"setup",l:"⚙️ 연결설정"},{k:"sync",l:"🔄 동기화"},{k:"customers",l:"👥 고객"},{k:"sales",l:"📊 매출"}];
+  return (
+    <div style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.65)",zIndex:1400,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <div style={{background:"#fff",borderRadius:16,width:"92%",maxWidth:860,maxHeight:"92vh",overflowY:"auto",boxShadow:"0 24px 80px rgba(0,0,0,0.45)",display:"flex",flexDirection:"column"}}>
+        <div style={{background:"linear-gradient(135deg,#1565c0,#0d47a1)",padding:"18px 24px",display:"flex",justifyContent:"space-between",alignItems:"center",borderRadius:"16px 16px 0 0",flexShrink:0}}>
+          <div>
+            <div style={{color:"#fff",fontSize:18,fontWeight:800}}>🔗 ecount ERP 연동</div>
+            <div style={{color:"rgba(255,255,255,0.7)",fontSize:12,marginTop:3}}>품목·재고·고객·단가·매출 동기화</div>
+          </div>
+          <button onClick={onClose} style={{background:"rgba(255,255,255,0.15)",border:"none",color:"#fff",fontSize:20,borderRadius:8,width:36,height:36,cursor:"pointer",fontWeight:700}}>✕</button>
+        </div>
+        <div style={{borderBottom:"2px solid #eee",display:"flex",padding:"0 24px",flexShrink:0}}>
+          {tabs.map(t=>(
+            <button key={t.k} onClick={()=>setTab(t.k)}
+              style={{padding:"10px 18px",cursor:"pointer",fontWeight:700,fontSize:13,background:"none",
+                border:"none",borderBottom:tab===t.k?"3px solid #1565c0":"3px solid transparent",
+                color:tab===t.k?"#1565c0":"#666"}}>
+              {t.l}
+            </button>
+          ))}
+        </div>
+        <div style={{padding:24,flex:1}}>
+          {tab==="setup"&&(
+            <div>
+              <div style={{background:"#e3f2fd",borderRadius:8,padding:"12px 16px",fontSize:13,color:"#1565c0",marginBottom:20,border:"1px solid #90caf9"}}>
+                📋 ecount 로그인 → 정보관리 → API인증키발급 → 발급ID 확인 후 입력
+              </div>
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:16,marginBottom:20}}>
+                {[["company_code","회사코드 *","예: EC56"],["user_id","발급 ID *","예: BRICSINDIA"],["zone","Zone","I / A / C"]].map(([k,l,p])=>(
+                  <div key={k}>
+                    <label style={{fontSize:12,fontWeight:700,color:"#555",display:"block",marginBottom:5}}>{l}</label>
+                    <input value={config[k]||""} onChange={e=>setC(k,e.target.value)} placeholder={p}
+                      style={{width:"100%",padding:"10px 12px",border:"1.5px solid #ccc",borderRadius:8,fontSize:14,boxSizing:"border-box",outline:"none"}}/>
+                  </div>
+                ))}
+                <div style={{gridColumn:"1/-1"}}>
+                  <label style={{fontSize:12,fontWeight:700,color:"#555",display:"block",marginBottom:5}}>API 인증키 *</label>
+                  <input type="password" value={config.api_key||""} onChange={e=>setC("api_key",e.target.value)}
+                    placeholder="API인증키발급 화면에서 복사"
+                    style={{width:"100%",padding:"10px 12px",border:"1.5px solid #ccc",borderRadius:8,fontSize:14,boxSizing:"border-box",outline:"none"}}/>
+                </div>
+              </div>
+              <div style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"center"}}>
+                <label style={{fontSize:12,fontWeight:700,color:"#555"}}>Environment</label>
+                <select value={config.environment||"test"} onChange={e=>setC("environment",e.target.value)} style={{padding:"10px 12px",border:"1.5px solid #ccc",borderRadius:8,fontSize:14}}>
+                  <option value="test">Test Key (sboapi)</option>
+                  <option value="live">Live Key (oapi)</option>
+                </select>
+                <button onClick={async()=>{const r=await call("ecount_zone");if(r.success){setC("zone",r.zone);alert("Zone found: "+r.zone);}else alert("Zone lookup failed: "+r.error);}} disabled={loading==="ecount_zone"} style={{padding:"11px 20px",background:loading==="ecount_zone"?"#aaa":"#6a1b9a",color:"#fff",border:"none",borderRadius:8,cursor:"pointer",fontWeight:700,fontSize:14}}>Find Zone</button>
+                <button onClick={saveConfig} style={{padding:"11px 24px",background:"#1565c0",color:"#fff",border:"none",borderRadius:8,cursor:"pointer",fontWeight:700,fontSize:14}}>💾 설정 저장</button>
+                <button onClick={async()=>{const r=await call("ecount_test");alert(r.success?"✅ "+r.message:"❌ "+r.error);}}
+                  disabled={loading==="ecount_test"}
+                  style={{padding:"11px 24px",background:loading==="ecount_test"?"#aaa":"#2e7d32",color:"#fff",border:"none",borderRadius:8,cursor:"pointer",fontWeight:700,fontSize:14}}>
+                  {loading==="ecount_test"?"⏳ 연결 중...":"🔌 연결 테스트"}
+                </button>
+              </div>
+            </div>
+          )}
+          {tab==="sync"&&(
+            <div>
+              {[
+                {action:"ecount_sync_products",icon:"📦",label:"품목 마스터",desc:"품목코드·이름·규격·단위 → 상품 DB"},
+                {action:"ecount_sync_stock",    icon:"🏭",label:"재고 현황",  desc:"창고별 현재고 → stock 컬럼"},
+                {action:"ecount_sync_customers",icon:"👥",label:"고객 정보",  desc:"거래처 목록·카테고리·연락처"},
+                {action:"ecount_sync_prices",   icon:"💰",label:"Unit Prices",desc:"ECOUNT Item Inquiry prices → Price A-F"},
+                {action:"ecount_sync_sales",    icon:"📊",label:"매출 데이터",desc:"매출 전표 → 매출 테이블"},
+              ].map(item=>(
+                <div key={item.action} style={{display:"flex",alignItems:"center",gap:16,padding:"14px 16px",background:"#f8f9ff",borderRadius:10,marginBottom:8,border:"1.5px solid #e0e0ff"}}>
+                  <span style={{fontSize:24}}>{item.icon}</span>
+                  <div style={{flex:1}}>
+                    <div style={{fontWeight:700,fontSize:14}}>{item.label}</div>
+                    <div style={{fontSize:12,color:"#888",marginTop:2}}>{item.desc}</div>
+                    {status[item.action]&&(
+                      <span style={{fontSize:11,padding:"2px 8px",borderRadius:10,marginTop:4,display:"inline-block",
+                        background:status[item.action].unsupported?"#fff3e0":status[item.action].success?"#e8f5e9":"#ffebee",
+                        color:status[item.action].unsupported?"#e65100":status[item.action].success?"#2e7d32":"#c62828"}}>
+                    {status[item.action].unsupported?"ℹ️ "+status[item.action].error:(status[item.action].success?"✅ "+(status[item.action].message||"완료"):"❌ "+status[item.action].error)}
+                      </span>
+                    )}
+                  </div>
+                  {(item.action==="ecount_sync_customers"||item.action==="ecount_sync_sales")&&<button onClick={()=>setCsvType(item.action==="ecount_sync_customers"?"customers":"sales")} style={{padding:"9px 14px",background:"#2e7d32",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700}}>📤 Upload</button>}
+                  <button onClick={()=>call(item.action)} disabled={loading===item.action}
+                    style={{padding:"9px 18px",background:loading===item.action?"#aaa":"#1565c0",
+                      color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700,minWidth:90}}>
+                    {loading===item.action?"⏳":"🔄 Sync"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          {tab==="customers"&&(
+            <div>
+              <button onClick={()=>setCsvType("customers")} style={{padding:"9px 18px",background:"#2e7d32",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700,marginBottom:16}}>📤 Upload Customer CSV</button>
+              <button onClick={async()=>{const r=await call("get_customers");if(r.success)setCustomers(r.data||[]);}}
+                style={{padding:"9px 18px",background:"#1565c0",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700,marginBottom:16}}>
+                🔄 고객 목록 불러오기
+              </button>
+              {customers.length===0?(
+                <div style={{textAlign:"center",padding:40,color:"#aaa"}}>
+                  동기화 탭에서 고객 정보를 먼저 동기화하세요.
+                </div>
+              ):(
+                <div style={{overflowX:"auto"}}>
+                  <table style={{width:"100%",fontSize:12}}>
+                    <thead><tr style={{background:"#1565c0",color:"#fff"}}>
+                      {["코드","거래처명","카테고리","전화","이메일"].map(h=>(
+                        <th key={h} style={{padding:"10px 12px",textAlign:"left"}}>{h}</th>
+                      ))}
+                    </tr></thead>
+                    <tbody>{customers.map((c,i)=>(
+                      <tr key={c.id} style={{background:i%2===0?"#fff":"#f5f5f5",borderBottom:"1px solid #eee"}}>
+                        <td style={{padding:"8px 12px",fontWeight:600,color:"#1565c0"}}>{c.cust_cd}</td>
+                        <td style={{padding:"8px 12px",fontWeight:600}}>{c.cust_nm}</td>
+                        <td style={{padding:"8px 12px"}}>{c.category||"-"}</td>
+                        <td style={{padding:"8px 12px"}}>{c.phone||"-"}</td>
+                        <td style={{padding:"8px 12px"}}>{c.email||"-"}</td>
+                      </tr>
+                    ))}</tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+          {tab==="sales"&&(
+            <div>
+              <div style={{display:"flex",gap:8,marginBottom:20,flexWrap:"wrap"}}>
+                {[["all","All imported"],["month","이번 달"],["week","이번 주"],["year","올해"]].map(([p,l])=>(
+                  <button key={p} onClick={async()=>{const r=await call("get_sales_summary",{period:p});if(r.success)setSalesData(r);}}
+                    style={{padding:"8px 16px",background:"#1565c0",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700}}>
+                    {l}
+                  </button>
+                ))}
+                <button onClick={()=>setCsvType("sales")} style={{padding:"8px 16px",background:"#2e7d32",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700}}>📤 Upload Sales CSV</button>
+              </div>
+              {!salesData?(
+                <div style={{textAlign:"center",padding:40,color:"#aaa"}}>매출 동기화 후 조회하세요.</div>
+              ):(
+                <>
+                  <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:12,marginBottom:20}}>
+                    {[
+                      {label:"총 매출",value:"₹"+Number(salesData.summary?.total_sales||0).toLocaleString("en-IN"),color:"#c41e3a"},
+                      {label:"거래처",value:(salesData.summary?.customer_count||0)+"개",color:"#1565c0"},
+                      {label:"품목",value:(salesData.summary?.product_count||0)+"개",color:"#2e7d32"},
+                      {label:"수량",value:Number(salesData.summary?.total_qty||0).toFixed(0)+"개",color:"#e65100"},
+                    ].map(card=>(
+                      <div key={card.label} style={{background:"#fff",borderRadius:10,padding:16,boxShadow:"0 2px 12px rgba(0,0,0,0.08)",textAlign:"center"}}>
+                        <div style={{fontSize:12,color:"#888",marginBottom:6}}>{card.label}</div>
+                        <div style={{fontSize:20,fontWeight:800,color:card.color}}>{card.value}</div>
+                      </div>
+                    ))}
+                  </div>
+                  <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:16}}>
+                    {[["top_products","📦 Top 품목","prod_nm","prod_cd"],["top_customers","👥 Top 거래처","cust_nm","cust_cd"]].map(([key,title,nm,cd])=>(
+                      <div key={key}>
+                        <div style={{fontSize:13,fontWeight:800,marginBottom:10}}>{title}</div>
+                        <table style={{width:"100%",fontSize:12}}>
+                          <thead><tr style={{background:"#f5f5f5"}}>
+                            <th style={{padding:"7px 10px",textAlign:"left"}}>이름</th>
+                            <th style={{padding:"7px 10px",textAlign:"right"}}>금액</th>
+                          </tr></thead>
+                          <tbody>{(salesData[key]||[]).map((r,i)=>(
+                            <tr key={i} style={{borderBottom:"1px solid #eee"}}>
+                              <td style={{padding:"7px 10px"}}>{r[nm]||r[cd]}</td>
+                              <td style={{padding:"7px 10px",textAlign:"right",color:"#c41e3a",fontWeight:700}}>
+                                ₹{Number(r.amt||0).toLocaleString("en-IN")}
+                              </td>
+                            </tr>
+                          ))}</tbody>
+                        </table>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+      {csvType&&<EcountCsvImportModal type={csvType} onConfirm={rows=>importCsv(csvType,rows)} onClose={()=>setCsvType("")}/>} 
+    </div>
+  );
+}
+
+
+// ── CSV Import Modal ─────────────────────────────────
+function EcountCsvImportModal({type,onConfirm,onClose}){
+  const [preview,setPreview]=useState(null); const [error,setError]=useState("");
+  const info={customers:{title:"Customer CSV",required:"cust_cd, cust_nm",hint:"cust_cd, cust_nm, category, contact, email, phone, address, grade, price_tier, memo"},prices:{title:"Price CSV",required:"prod_cd, price_tier, price",hint:"prod_cd, price_tier (A-F), price"},sales:{title:"Sales CSV",required:"sale_dt, prod_cd",hint:"sale_dt (YYYYMMDD), cust_cd, cust_nm, prod_cd, prod_nm, qty, unit_price, supply_amt, tax_amt, total_amt"}}[type];
+  const parse=e=>{const f=e.target.files?.[0];if(!f)return;const reader=new FileReader();reader.onload=ev=>{try{const lines=String(ev.target.result).replace(/^\uFEFF/,"").split(/\r?\n/).filter(x=>x.trim());if(lines.length<2)throw new Error("CSV must contain header and rows");const split=line=>{const out=[];let cur="",q=false;for(const ch of line){if(ch==='"')q=!q;else if(ch===","&&!q){out.push(cur.trim());cur="";}else cur+=ch;}out.push(cur.trim());return out.map(v=>v.replace(/^"|"$/g,""));};const headerIndex=Math.max(0,lines.findIndex(line=>{const h=line.toLowerCase();return h.includes("date")&&(h.includes("item")||h.includes("qty")||h.includes("quantity"));}));const headers=split(lines[headerIndex]).map(h=>h.toLowerCase().replace(/\s+/g,"_").replace(/[^a-z0-9_]/g,""));const rows=lines.slice(headerIndex+1).map(line=>{const vals=split(line),r={};headers.forEach((h,i)=>r[h]=vals[i]||"");return r;}).filter(r=>Object.values(r).some(Boolean));setPreview({headers,rows});setError("");}catch(err){setError(err.message);}};reader.readAsText(f,"utf-8");};
+  return <div style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,.65)",zIndex:1500,display:"flex",alignItems:"center",justifyContent:"center"}}><div style={{background:"#fff",borderRadius:14,padding:26,width:"92%",maxWidth:760,maxHeight:"88vh",overflowY:"auto"}}><div style={{display:"flex",justifyContent:"space-between",marginBottom:14}}><h3 style={{margin:0,color:"#1565c0"}}>📥 {info.title}</h3><button onClick={onClose} style={{border:0,background:"none",fontSize:22,cursor:"pointer"}}>✕</button></div><div style={{background:"#e3f2fd",padding:12,borderRadius:8,fontSize:12,marginBottom:14}}>Required columns: <strong>{info.required}</strong><br/>Supported: {info.hint}<br/>Existing records are updated by code; new records are added where applicable.</div>{error&&<div style={{color:"#c62828",background:"#ffebee",padding:10,borderRadius:7,marginBottom:12}}>{error}</div>}<input type="file" accept=".csv,.txt" onChange={parse} style={{width:"100%",padding:12,border:"2px dashed #bbb",borderRadius:8,marginBottom:14}}/>{preview&&<div style={{fontSize:12,marginBottom:14}}><strong>✅ {preview.rows.length} rows</strong><div style={{overflowX:"auto",maxHeight:160,marginTop:8}}><table style={{fontSize:11,width:"100%"}}><thead><tr>{preview.headers.slice(0,8).map(h=><th key={h} style={{padding:5,background:"#f5f5f5",textAlign:"left"}}>{h}</th>)}</tr></thead><tbody>{preview.rows.slice(0,4).map((r,i)=><tr key={i}>{preview.headers.slice(0,8).map(h=><td key={h} style={{padding:5,borderBottom:"1px solid #eee"}}>{r[h]}</td>)}</tr>)}</tbody></table></div></div>}<div style={{display:"flex",justifyContent:"flex-end",gap:8}}><button onClick={onClose} style={{padding:"9px 18px",background:"#fff",border:"1px solid #ccc",borderRadius:7}}>Cancel</button>{preview&&<button onClick={()=>{onConfirm(preview.rows);onClose();}} style={{padding:"9px 20px",background:"#1565c0",color:"#fff",border:0,borderRadius:7,fontWeight:700}}>Import {preview.rows.length} rows</button>}</div></div></div>;
+}
+
+function CsvImportModal({onConfirm,onClose}){
+  const [preview,setPreview]=useState(null);
+  const [error,setError]=useState("");
+  const handleFile=e=>{
+    const f=e.target.files[0];if(!f)return;
+    const reader=new FileReader();
+    reader.onload=ev=>{
+      try{
+        const lines=ev.target.result.split("\n").filter(l=>l.trim());
+        const headers=lines[0].split(",").map(h=>h.trim().toLowerCase().replace(/\s+/g,"_").replace(/[^a-z0-9_]/g,""));
+        const rows=lines.slice(1).map(line=>{
+          const vals=[];let cur="",inQ=false;
+          for(let i=0;i<line.length;i++){
+            if(line[i]==='"'){inQ=!inQ;}
+            else if(line[i]===","&&!inQ){vals.push(cur.trim());cur="";}
+            else cur+=line[i];
+          }
+          vals.push(cur.trim());
+          const obj={};headers.forEach((h,i)=>{obj[h]=vals[i]?.replace(/^"|"$/g,"")||"";});
+          return obj;
+        }).filter(r=>r.code||r[headers[0]]);
+        setPreview({headers,rows});setError("");
+      }catch(e){setError("파일 오류: "+e.message);}
+    };
+    reader.readAsText(f,"utf-8");
+  };
+  return (
+    <div style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.65)",zIndex:1300,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <div style={{background:"#fff",borderRadius:14,padding:28,width:"90%",maxWidth:700,maxHeight:"88vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,0.4)"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16}}>
+          <h3 style={{margin:0,fontSize:17,color:"#2e7d32"}}>📤 CSV 가져오기</h3>
+          <button onClick={onClose} style={{border:"none",background:"none",fontSize:22,cursor:"pointer"}}>✕</button>
+        </div>
+        <div style={{background:"#e8f5e9",borderRadius:8,padding:"12px 16px",fontSize:13,color:"#555",marginBottom:16}}>
+          💡 <strong>사용법:</strong><br/>
+          1) 기존 Excel 파일을 열기<br/>
+          2) 파일 → 다른이름으로 저장 → <strong>CSV (쉼표로 분리)</strong> 선택<br/>
+          3) 저장된 CSV 파일을 아래에서 선택<br/>
+          4) <strong>code</strong> 컬럼 기준으로 기존 상품 업데이트, 새 코드는 추가됩니다.
+        </div>
+        <div style={{background:"#fff3e0",borderRadius:8,padding:"10px 14px",fontSize:12,color:"#e65100",marginBottom:16}}>
+          ⚠️ CSV 첫 행은 반드시 컬럼명이어야 합니다.<br/>
+          필수: <strong>code</strong> / 선택: manufacturer, description, spec, supplier, units, stock, gst_pct, status,<br/>
+          price_a, price_b, price_c, price_d, price_e, price_f (또는 invoice, mrp)
+        </div>
+        {error&&<div style={{background:"#ffebee",color:"#c62828",padding:"10px 14px",borderRadius:7,marginBottom:12,fontSize:13}}>{error}</div>}
+        <input type="file" accept=".csv,.txt" onChange={handleFile}
+          style={{width:"100%",padding:12,border:"2px dashed #ccc",borderRadius:8,marginBottom:16,fontSize:14,cursor:"pointer"}}/>
+        {preview&&(
+          <div style={{marginBottom:16}}>
+            <div style={{fontSize:13,fontWeight:700,color:"#2e7d32",marginBottom:8}}>
+              ✅ {preview.rows.length}행 인식 · 컬럼: {preview.headers.slice(0,8).join(", ")}{preview.headers.length>8?"...":""}
+            </div>
+            <div style={{overflowX:"auto",maxHeight:180,border:"1px solid #eee",borderRadius:7}}>
+              <table style={{width:"100%",fontSize:11,borderCollapse:"collapse"}}>
+                <thead><tr style={{background:"#f5f5f5"}}>
+                  {preview.headers.slice(0,8).map(h=><th key={h} style={{padding:"6px 8px",border:"1px solid #eee",textAlign:"left"}}>{h}</th>)}
+                </tr></thead>
+                <tbody>{preview.rows.slice(0,5).map((r,i)=>(
+                  <tr key={i}>{preview.headers.slice(0,8).map(h=>(
+                    <td key={h} style={{padding:"5px 8px",border:"1px solid #eee",maxWidth:120,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{r[h]||""}</td>
+                  ))}</tr>
+                ))}</tbody>
+              </table>
+            </div>
+          </div>
+        )}
+        <div style={{display:"flex",gap:10,justifyContent:"flex-end"}}>
+          <button onClick={onClose} style={{padding:"10px 20px",border:"1.5px solid #ccc",borderRadius:7,background:"#fff",cursor:"pointer",fontSize:14}}>취소</button>
+          {preview&&(
+            <button onClick={()=>{onConfirm(preview.rows);onClose();}}
+              style={{padding:"10px 24px",background:"#2e7d32",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700,fontSize:14}}>
+              ✅ 가져오기 ({preview.rows.length}행)
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+// ════════════════════════════════════════════════════════════
+// 기능 1·3: 가격 이력 비교 Modal (원가·MRP 1년 이력)
+// ════════════════════════════════════════════════════════════
+function PriceHistoryModal({product, history, onClose}){
+  const prodHistory = history.filter(h=>h.code===product.code)
+    .sort((a,b)=>new Date(b.date)-new Date(a.date));
+  const fmtDate = d => d ? d.slice(0,10) : "-";
+  const diff = (cur, prev) => {
+    if(prev==null||prev===0||cur==null) return null;
+    const d = cur - prev;
+    const pct = ((d/prev)*100).toFixed(1);
+    return {d, pct, up: d>0};
+  };
+  const DiffBadge = ({cur, prev}) => {
+    const r = diff(cur, prev);
+    if(!r) return null;
+    return <span style={{fontSize:10,marginLeft:4,padding:"1px 5px",borderRadius:4,fontWeight:700,
+      background:r.up?"#ffebee":"#e8f5e9",color:r.up?"#c62828":"#2e7d32"}}>
+      {r.up?"▲":"▼"}{Math.abs(r.pct)}%
+    </span>;
+  };
+  return (
+    <div style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.65)",zIndex:1300,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <div style={{background:"#fff",borderRadius:14,width:"96%",maxWidth:900,maxHeight:"90vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,0.4)"}}>
+        <div style={{background:"linear-gradient(135deg,#1a237e,#283593)",padding:"16px 24px",display:"flex",justifyContent:"space-between",alignItems:"center",borderRadius:"14px 14px 0 0"}}>
+          <div>
+            <div style={{color:"#fff",fontSize:16,fontWeight:800}}>📊 가격 이력 비교</div>
+            <div style={{color:"rgba(255,255,255,0.7)",fontSize:12,marginTop:2}}>{product.code} — {product.description}</div>
+          </div>
+          <button onClick={onClose} style={{background:"rgba(255,255,255,0.15)",border:"none",color:"#fff",fontSize:18,borderRadius:8,width:32,height:32,cursor:"pointer"}}>✕</button>
+        </div>
+        <div style={{padding:20}}>
+          {/* 현재 vs 직전 비교 카드 */}
+          {prodHistory.length >= 2 && (
+            <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:10,marginBottom:20}}>
+              {[
+                {label:"원가(Cost)",cur:prodHistory[0]?.cost_price,prev:prodHistory[1]?.cost_price},
+                {label:"Price A",cur:prodHistory[0]?.price_a,prev:prodHistory[1]?.price_a},
+                {label:"Price F/MRP",cur:prodHistory[0]?.price_f,prev:prodHistory[1]?.price_f},
+                {label:"GST%",cur:(prodHistory[0]?.gst_pct||0)*100,prev:(prodHistory[1]?.gst_pct||0)*100,pct:true},
+              ].map(item=>(
+                <div key={item.label} style={{background:"#f8f9ff",borderRadius:10,padding:12,border:"1.5px solid #e0e0ff",textAlign:"center"}}>
+                  <div style={{fontSize:11,color:"#888",marginBottom:4}}>{item.label}</div>
+                  <div style={{fontSize:16,fontWeight:800,color:"#1a237e"}}>
+                    {item.pct?item.cur?.toFixed(1)+"%":"₹"+(item.cur||0).toLocaleString("en-IN")}
+                  </div>
+                  <DiffBadge cur={item.cur} prev={item.prev}/>
+                  <div style={{fontSize:10,color:"#aaa",marginTop:4}}>
+                    전: {item.pct?item.prev?.toFixed(1)+"%":"₹"+(item.prev||0).toLocaleString("en-IN")}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {/* 이력 테이블 */}
+          {prodHistory.length === 0 ? (
+            <div style={{textAlign:"center",padding:40,color:"#aaa"}}>
+              <div style={{fontSize:36,marginBottom:12}}>📋</div>
+              <div>가격 이력이 없습니다.<br/>가격을 수정하면 자동으로 기록됩니다.</div>
+            </div>
+          ) : (
+            <div style={{overflowX:"auto"}}>
+              <table style={{width:"100%",fontSize:12,borderCollapse:"collapse"}}>
+                <thead><tr style={{background:"#1a237e",color:"#fff"}}>
+                  {["날짜","원가(Cost)","Price A","Price B","Price C","Price D","Price E","Price F/MRP","GST%"].map(h=>(
+                    <th key={h} style={{padding:"9px 10px",textAlign:"right",whiteSpace:"nowrap",fontWeight:600}}>{h}</th>
+                  ))}
+                </tr></thead>
+                <tbody>
+                  {prodHistory.map((h,i)=>{
+                    const prev = prodHistory[i+1];
+                    const cell = (cur, pv) => {
+                      const r = diff(cur, pv);
+                      return <td style={{padding:"8px 10px",textAlign:"right",background:r?(r.up?"#fff5f5":"#f5fff5"):"",fontWeight:i===0?700:400}}>
+                        ₹{(cur||0).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2})}
+                        {r&&<span style={{fontSize:9,marginLeft:2,color:r.up?"#c62828":"#2e7d32"}}>{r.up?"▲":"▼"}{Math.abs(r.pct)}%</span>}
+                      </td>;
+                    };
+                    return (
+                      <tr key={h.id} style={{borderBottom:"1px solid #eee",background:i===0?"#fffde7":""}}>
+                        <td style={{padding:"8px 10px",fontWeight:i===0?700:400,color:"#333",whiteSpace:"nowrap"}}>
+                          {fmtDate(h.date)}{i===0&&<span style={{marginLeft:4,background:"#ff9800",color:"#fff",fontSize:9,padding:"1px 5px",borderRadius:3}}>현재</span>}
+                        </td>
+                        {cell(h.cost_price, prev?.cost_price)}
+                        {cell(h.price_a, prev?.price_a)}
+                        {cell(h.price_b, prev?.price_b)}
+                        {cell(h.price_c, prev?.price_c)}
+                        {cell(h.price_d, prev?.price_d)}
+                        {cell(h.price_e, prev?.price_e)}
+                        {cell(h.price_f, prev?.price_f)}
+                        <td style={{padding:"8px 10px",textAlign:"right"}}>{Math.round((h.gst_pct||0)*100)}%</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ════════════════════════════════════════════════════════════
+// 기능 2: 자동 가격 계산기 Modal
+// ════════════════════════════════════════════════════════════
+function AutoPriceModal({product, tierConfig, marginConfig, onApply, onSaveMargins, onClose}){
+  const [mc, setMc] = useState({...marginConfig});
+  const [costPrice, setCostPrice] = useState(product.cost_price||0);
+  const [gst, setGst] = useState(product.gst_pct||0.05);
+  const [results, setResults] = useState({});
+  const [calcMode, setCalcMode] = useState("cost_plus"); // cost_plus | mrp_back
+
+  const calculate = () => {
+    const cost = parseFloat(costPrice)||0;
+    const g = parseFloat(gst)||0;
+    const r = {};
+    if(calcMode==="cost_plus"){
+      // 원가 + 마진율 방식
+      TIER_KEYS.forEach(t=>{
+        const margin = (parseFloat(mc[t])||0)/100;
+        r["price_"+t] = Math.round(cost * (1+margin) * (1+g) * 100)/100;
+      });
+    } else {
+      // MRP 역산 방식
+      const mrp = parseFloat(mc.mrp_base)||0;
+      TIER_KEYS.forEach((t,i)=>{
+        const ratio = (parseFloat(mc["mrp_ratio_"+t])||0)/100;
+        r["price_"+t] = Math.round(mrp * ratio * 100)/100;
+      });
+    }
+    setResults(r);
+  };
+
+  return (
+    <div style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.65)",zIndex:1300,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <div style={{background:"#fff",borderRadius:14,width:"95%",maxWidth:720,maxHeight:"90vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,0.4)"}}>
+        <div style={{background:"linear-gradient(135deg,#e65100,#bf360c)",padding:"16px 24px",display:"flex",justifyContent:"space-between",alignItems:"center",borderRadius:"14px 14px 0 0"}}>
+          <div>
+            <div style={{color:"#fff",fontSize:16,fontWeight:800}}>🧮 자동 가격 계산기</div>
+            <div style={{color:"rgba(255,255,255,0.7)",fontSize:12,marginTop:2}}>{product.code} — {product.description}</div>
+          </div>
+          <button onClick={onClose} style={{background:"rgba(255,255,255,0.15)",border:"none",color:"#fff",fontSize:18,borderRadius:8,width:32,height:32,cursor:"pointer"}}>✕</button>
+        </div>
+        <div style={{padding:24}}>
+          {/* 계산 방식 선택 */}
+          <div style={{display:"flex",gap:8,marginBottom:20}}>
+            {[["cost_plus","원가 + 마진율 방식"],["mrp_back","MRP 역산 방식"]].map(([v,l])=>(
+              <button key={v} onClick={()=>setCalcMode(v)}
+                style={{flex:1,padding:"10px",border:"2px solid "+(calcMode===v?"#e65100":"#ddd"),
+                  borderRadius:8,cursor:"pointer",fontWeight:700,fontSize:13,
+                  background:calcMode===v?"#fff3e0":"#fff",color:calcMode===v?"#e65100":"#666"}}>
+                {l}
+              </button>
+            ))}
+          </div>
+
+          {calcMode==="cost_plus" ? (
+            <>
+              {/* 기본 정보 */}
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12,marginBottom:16}}>
+                <div>
+                  <label style={{fontSize:12,fontWeight:700,color:"#555",display:"block",marginBottom:4}}>수입 원가 (Cost Price) ₹</label>
+                  <input type="number" value={costPrice} onChange={e=>setCostPrice(e.target.value)}
+                    style={{width:"100%",padding:"10px 12px",border:"2px solid #e65100",borderRadius:7,fontSize:15,boxSizing:"border-box",outline:"none",fontWeight:700}}/>
+                </div>
+                <div>
+                  <label style={{fontSize:12,fontWeight:700,color:"#555",display:"block",marginBottom:4}}>GST %</label>
+                  <select value={gst} onChange={e=>setGst(parseFloat(e.target.value))}
+                    style={{width:"100%",padding:"10px 12px",border:"1.5px solid #ccc",borderRadius:7,fontSize:14,background:"#fff"}}>
+                    <option value={0}>0%</option><option value={0.05}>5%</option>
+                    <option value={0.12}>12%</option><option value={0.18}>18%</option>
+                  </select>
+                </div>
+              </div>
+              {/* 마진율 설정 */}
+              <div style={{background:"#fff3e0",borderRadius:10,padding:16,marginBottom:16,border:"1.5px solid #ffe0b2"}}>
+                <div style={{fontSize:12,fontWeight:800,color:"#e65100",marginBottom:12}}>마진율 설정 (%) — 저장하면 다음 계산에 자동 적용</div>
+                <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10}}>
+                  {TIER_KEYS.map(t=>(
+                    <div key={t}>
+                      <label style={{fontSize:11,fontWeight:700,color:"#555",display:"block",marginBottom:3}}>
+                        {tierConfig[t]?.label||"Price "+t.toUpperCase()} 마진%
+                      </label>
+                      <input type="number" value={mc[t]||""} onChange={e=>setMc(p=>({...p,[t]:e.target.value}))}
+                        placeholder="예: 20"
+                        style={{width:"100%",padding:"8px 10px",border:"1.5px solid #ffcc80",borderRadius:6,fontSize:13,boxSizing:"border-box",outline:"none"}}/>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div style={{background:"#e8f5e9",borderRadius:10,padding:16,marginBottom:16,border:"1.5px solid #a5d6a7"}}>
+                <div style={{fontSize:12,fontWeight:800,color:"#2e7d32",marginBottom:12}}>MRP 기준 역산 — MRP 대비 비율(%) 설정</div>
+                <div style={{marginBottom:10}}>
+                  <label style={{fontSize:12,fontWeight:700,color:"#555",display:"block",marginBottom:4}}>MRP (소비자가) ₹</label>
+                  <input type="number" value={mc.mrp_base||""} onChange={e=>setMc(p=>({...p,mrp_base:e.target.value}))}
+                    placeholder="MRP 금액 입력"
+                    style={{width:"100%",padding:"10px 12px",border:"2px solid #2e7d32",borderRadius:7,fontSize:15,boxSizing:"border-box",outline:"none",fontWeight:700}}/>
+                </div>
+                <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10}}>
+                  {TIER_KEYS.map(t=>(
+                    <div key={t}>
+                      <label style={{fontSize:11,fontWeight:700,color:"#555",display:"block",marginBottom:3}}>
+                        {tierConfig[t]?.label||"Price "+t.toUpperCase()} (MRP의 %)
+                      </label>
+                      <input type="number" value={mc["mrp_ratio_"+t]||""} onChange={e=>setMc(p=>({...p,["mrp_ratio_"+t]:e.target.value}))}
+                        placeholder="예: 60"
+                        style={{width:"100%",padding:"8px 10px",border:"1.5px solid #a5d6a7",borderRadius:6,fontSize:13,boxSizing:"border-box",outline:"none"}}/>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* 계산 버튼 */}
+          <button onClick={calculate}
+            style={{width:"100%",padding:12,background:"#e65100",color:"#fff",border:"none",borderRadius:8,cursor:"pointer",fontWeight:800,fontSize:15,marginBottom:16}}>
+            🧮 가격 계산하기
+          </button>
+
+          {/* 계산 결과 */}
+          {Object.keys(results).length > 0 && (
+            <div style={{background:"#f8f9ff",borderRadius:10,padding:16,border:"1.5px solid #c5cae9",marginBottom:16}}>
+              <div style={{fontSize:13,fontWeight:800,color:"#1a237e",marginBottom:12}}>📊 계산 결과</div>
+              <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:8}}>
+                {TIER_KEYS.map(t=>(
+                  <div key={t} style={{background:"#fff",borderRadius:8,padding:"10px 12px",border:"1.5px solid #e0e0ff",textAlign:"center"}}>
+                    <div style={{fontSize:11,color:"#888",marginBottom:3}}>{tierConfig[t]?.label||"Price "+t.toUpperCase()}</div>
+                    <div style={{fontSize:16,fontWeight:800,color:"#c41e3a"}}>
+                      ₹{(results["price_"+t]||0).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2})}
+                    </div>
+                    <div style={{fontSize:10,color:"#aaa",marginTop:2}}>
+                      현재: ₹{(product["price_"+t]||0).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2})}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div style={{display:"flex",gap:10,justifyContent:"flex-end"}}>
+            <button onClick={()=>onSaveMargins(mc)} style={{padding:"10px 18px",background:"#0288d1",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700}}>
+              💾 마진율 저장
+            </button>
+            <button onClick={onClose} style={{padding:"10px 18px",border:"1.5px solid #ccc",borderRadius:7,background:"#fff",cursor:"pointer"}}>취소</button>
+            {Object.keys(results).length > 0 && (
+              <button onClick={()=>{onApply(results);onClose();}}
+                style={{padding:"10px 20px",background:"#c41e3a",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700}}>
+                ✅ 이 상품에 적용
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ════════════════════════════════════════════════════════════
+// 기능 4: 재고 공급 계획 Modal
+// ════════════════════════════════════════════════════════════
+function SupplyPlanModal({products, tierConfig, gradeMap, onClose}){
+  const [plans, setPlans] = useState(()=>{
+    try{return JSON.parse(localStorage.getItem("kfooddb_supply_plans")||"[]");}catch{return [];}
+  });
+  const [form, setForm] = useState({prod_code:"",customer_grade:"a",customer_name:"",qty:0,supply_date:"",memo:"",status:"planned"});
+  const [filterProd, setFilterProd] = useState("ALL");
+  const [showAdd, setShowAdd] = useState(false);
+
+  const savePlans = (p) => {
+    setPlans(p);
+    localStorage.setItem("kfooddb_supply_plans", JSON.stringify(p));
+  };
+
+  const addPlan = () => {
+    if(!form.prod_code||!form.customer_name||!form.qty){alert("상품·거래처·수량을 입력하세요");return;}
+    const newPlan = {...form, id:Date.now(), created_at:new Date().toISOString()};
+    savePlans([...plans, newPlan]);
+    setForm({prod_code:"",customer_grade:"a",customer_name:"",qty:0,supply_date:"",memo:"",status:"planned"});
+    setShowAdd(false);
+  };
+
+  const deletePlan = (id) => {
+    if(!window.confirm("삭제하시겠습니까?"))return;
+    savePlans(plans.filter(p=>p.id!==id));
+  };
+
+  const updateStatus = (id, status) => {
+    savePlans(plans.map(p=>p.id===id?{...p,status}:p));
+  };
+
+  // 재고 vs 공급계획 분석
+  const stockAnalysis = products.filter(p=>!isDeleted(p)&&!isStaff(p)&&parseFloat(p.stock)>0).map(prod=>{
+    const totalStock = parseFloat(prod.stock)||0;
+    const prodPlans = plans.filter(pl=>pl.prod_code===prod.code&&pl.status!=="cancelled");
+    const totalPlanned = prodPlans.filter(p=>p.status==="planned").reduce((s,p)=>s+parseFloat(p.qty||0),0);
+    const totalShipped = prodPlans.filter(p=>p.status==="shipped").reduce((s,p)=>s+parseFloat(p.qty||0),0);
+    const remaining = totalStock - totalShipped - totalPlanned;
+    return {prod, totalStock, totalPlanned, totalShipped, remaining, plans:prodPlans};
+  });
+
+  const filteredPlans = filterProd==="ALL" ? plans : plans.filter(p=>p.prod_code===filterProd);
+  const statusColor = {planned:"#1565c0", shipped:"#2e7d32", cancelled:"#aaa"};
+  const statusBg = {planned:"#e3f2fd", shipped:"#e8f5e9", cancelled:"#f5f5f5"};
+  const statusLabel = {planned:"공급 예정", shipped:"출고 완료", cancelled:"취소"};
+
+  return (
+    <div style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.65)",zIndex:1300,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <div style={{background:"#fff",borderRadius:14,width:"97%",maxWidth:1100,maxHeight:"92vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,0.4)"}}>
+        <div style={{background:"linear-gradient(135deg,#1b5e20,#2e7d32)",padding:"16px 24px",display:"flex",justifyContent:"space-between",alignItems:"center",borderRadius:"14px 14px 0 0",flexShrink:0}}>
+          <div>
+            <div style={{color:"#fff",fontSize:16,fontWeight:800}}>📦 재고 공급 계획</div>
+            <div style={{color:"rgba(255,255,255,0.7)",fontSize:12,marginTop:2}}>품목별·고객사별 공급 계획 및 출고 관리</div>
+          </div>
+          <button onClick={onClose} style={{background:"rgba(255,255,255,0.15)",border:"none",color:"#fff",fontSize:18,borderRadius:8,width:32,height:32,cursor:"pointer"}}>✕</button>
+        </div>
+
+        <div style={{padding:20}}>
+          {/* 재고 현황 요약 */}
+          <div style={{marginBottom:20}}>
+            <div style={{fontSize:13,fontWeight:800,color:"#1b5e20",marginBottom:10}}>📊 재고 vs 공급계획 현황</div>
+            <div style={{overflowX:"auto"}}>
+              <table style={{width:"100%",fontSize:12,borderCollapse:"collapse"}}>
+                <thead><tr style={{background:"#1b5e20",color:"#fff"}}>
+                  {["상품코드","상품명","현재고","출고완료","공급예정","잔여재고","상태"].map(h=>(
+                    <th key={h} style={{padding:"9px 10px",textAlign:"center",whiteSpace:"nowrap"}}>{h}</th>
+                  ))}
+                </tr></thead>
+                <tbody>
+                  {stockAnalysis.length===0?(
+                    <tr><td colSpan={7} style={{padding:20,textAlign:"center",color:"#aaa"}}>재고 있는 상품 없음</td></tr>
+                  ):stockAnalysis.map(({prod,totalStock,totalPlanned,totalShipped,remaining},i)=>(
+                    <tr key={prod.id} style={{background:i%2===0?"#fff":"#f9fafb",borderBottom:"1px solid #eee"}}>
+                      <td style={{padding:"8px 10px",fontWeight:700,color:"#1b5e20"}}>{prod.code}</td>
+                      <td style={{padding:"8px 10px",maxWidth:200,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{prod.description}</td>
+                      <td style={{padding:"8px 10px",textAlign:"center",fontWeight:700}}>{totalStock}</td>
+                      <td style={{padding:"8px 10px",textAlign:"center",color:"#2e7d32",fontWeight:700}}>{totalShipped}</td>
+                      <td style={{padding:"8px 10px",textAlign:"center",color:"#1565c0",fontWeight:700}}>{totalPlanned}</td>
+                      <td style={{padding:"8px 10px",textAlign:"center",fontWeight:800,
+                        color:remaining<0?"#c62828":remaining<10?"#e65100":"#2e7d32"}}>
+                        {remaining}
+                        {remaining < 0 && <span style={{fontSize:10,marginLeft:3}}>⚠️초과</span>}
+                      </td>
+                      <td style={{padding:"8px 10px",textAlign:"center"}}>
+                        <span style={{fontSize:11,padding:"2px 8px",borderRadius:10,fontWeight:700,
+                          background:remaining<=0?"#ffebee":remaining<10?"#fff3e0":"#e8f5e9",
+                          color:remaining<=0?"#c62828":remaining<10?"#e65100":"#2e7d32"}}>
+                          {remaining<=0?"품절임박":remaining<10?"소량":"충분"}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* 공급 계획 목록 */}
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
+            <div style={{fontSize:13,fontWeight:800,color:"#1b5e20"}}>📋 공급 계획 목록</div>
+            <div style={{display:"flex",gap:8}}>
+              <select value={filterProd} onChange={e=>setFilterProd(e.target.value)}
+                style={{padding:"7px 10px",border:"1.5px solid #ddd",borderRadius:7,fontSize:12,background:"#fff"}}>
+                <option value="ALL">전체 상품</option>
+                {[...new Set(plans.map(p=>p.prod_code))].map(c=>(
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
+              <button onClick={()=>setShowAdd(true)}
+                style={{padding:"7px 14px",background:"#1b5e20",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700,fontSize:12}}>
+                ➕ 공급 계획 추가
+              </button>
+            </div>
+          </div>
+
+          {/* 공급 계획 추가 폼 */}
+          {showAdd && (
+            <div style={{background:"#e8f5e9",borderRadius:10,padding:16,marginBottom:16,border:"1.5px solid #a5d6a7"}}>
+              <div style={{fontSize:13,fontWeight:700,color:"#1b5e20",marginBottom:12}}>➕ 새 공급 계획</div>
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:10,marginBottom:10}}>
+                <div>
+                  <label style={{fontSize:11,fontWeight:700,display:"block",marginBottom:3}}>상품 *</label>
+                  <select value={form.prod_code} onChange={e=>setForm(p=>({...p,prod_code:e.target.value}))}
+                    style={{width:"100%",padding:"8px 10px",border:"1.5px solid #ccc",borderRadius:6,fontSize:13,background:"#fff"}}>
+                    <option value="">상품 선택</option>
+                    {products.filter(p=>!isDeleted(p)).map(p=>(
+                      <option key={p.id} value={p.code}>{p.code} — {p.description?.slice(0,30)}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label style={{fontSize:11,fontWeight:700,display:"block",marginBottom:3}}>고객 등급</label>
+                  <select value={form.customer_grade} onChange={e=>setForm(p=>({...p,customer_grade:e.target.value}))}
+                    style={{width:"100%",padding:"8px 10px",border:"1.5px solid #ccc",borderRadius:6,fontSize:13,background:"#fff"}}>
+                    {TIER_KEYS.map(t=>(
+                      <option key={t} value={t}>{tierConfig[t]?.label||"Price "+t.toUpperCase()}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label style={{fontSize:11,fontWeight:700,display:"block",marginBottom:3}}>거래처명 *</label>
+                  <input value={form.customer_name} onChange={e=>setForm(p=>({...p,customer_name:e.target.value}))}
+                    placeholder="예: ABC Distributor"
+                    style={{width:"100%",padding:"8px 10px",border:"1.5px solid #ccc",borderRadius:6,fontSize:13,boxSizing:"border-box",outline:"none"}}/>
+                </div>
+                <div>
+                  <label style={{fontSize:11,fontWeight:700,display:"block",marginBottom:3}}>수량 *</label>
+                  <input type="number" value={form.qty||""} onChange={e=>setForm(p=>({...p,qty:e.target.value}))}
+                    placeholder="공급 수량"
+                    style={{width:"100%",padding:"8px 10px",border:"1.5px solid #ccc",borderRadius:6,fontSize:13,boxSizing:"border-box",outline:"none"}}/>
+                </div>
+                <div>
+                  <label style={{fontSize:11,fontWeight:700,display:"block",marginBottom:3}}>공급 예정일</label>
+                  <input type="date" value={form.supply_date} onChange={e=>setForm(p=>({...p,supply_date:e.target.value}))}
+                    style={{width:"100%",padding:"8px 10px",border:"1.5px solid #ccc",borderRadius:6,fontSize:13,boxSizing:"border-box",outline:"none"}}/>
+                </div>
+                <div>
+                  <label style={{fontSize:11,fontWeight:700,display:"block",marginBottom:3}}>메모</label>
+                  <input value={form.memo} onChange={e=>setForm(p=>({...p,memo:e.target.value}))}
+                    placeholder="특이사항"
+                    style={{width:"100%",padding:"8px 10px",border:"1.5px solid #ccc",borderRadius:6,fontSize:13,boxSizing:"border-box",outline:"none"}}/>
+                </div>
+              </div>
+              <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}>
+                <button onClick={()=>setShowAdd(false)} style={{padding:"8px 16px",border:"1.5px solid #ccc",borderRadius:7,background:"#fff",cursor:"pointer"}}>취소</button>
+                <button onClick={addPlan} style={{padding:"8px 18px",background:"#1b5e20",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700}}>✅ 추가</button>
+              </div>
+            </div>
+          )}
+
+          {/* 공급 계획 테이블 */}
+          {filteredPlans.length===0 ? (
+            <div style={{textAlign:"center",padding:30,color:"#aaa",background:"#f9f9f9",borderRadius:10}}>
+              공급 계획이 없습니다. ➕ 버튼으로 추가하세요.
+            </div>
+          ) : (
+            <div style={{overflowX:"auto"}}>
+              <table style={{width:"100%",fontSize:12,borderCollapse:"collapse"}}>
+                <thead><tr style={{background:"#37474f",color:"#fff"}}>
+                  {["상품코드","거래처","등급","수량","공급예정일","메모","상태","관리"].map(h=>(
+                    <th key={h} style={{padding:"9px 10px",textAlign:"center",whiteSpace:"nowrap"}}>{h}</th>
+                  ))}
+                </tr></thead>
+                <tbody>
+                  {filteredPlans.sort((a,b)=>new Date(a.supply_date||"9999")-new Date(b.supply_date||"9999")).map((pl,i)=>(
+                    <tr key={pl.id} style={{background:i%2===0?"#fff":"#f9fafb",borderBottom:"1px solid #eee",
+                      opacity:pl.status==="cancelled"?0.5:1}}>
+                      <td style={{padding:"8px 10px",fontWeight:700,color:"#1b5e20"}}>{pl.prod_code}</td>
+                      <td style={{padding:"8px 10px",fontWeight:600}}>{pl.customer_name}</td>
+                      <td style={{padding:"8px 10px",textAlign:"center"}}>
+                        <span style={{fontSize:10,padding:"2px 6px",borderRadius:4,background:"#eef2f7",color:"#0a2342",fontWeight:700}}>
+                          {tierConfig[pl.customer_grade]?.label||"Price "+String(pl.customer_grade||"").toUpperCase()}
+                        </span>
+                      </td>
+                      <td style={{padding:"8px 10px",textAlign:"center",fontWeight:700}}>{pl.qty}</td>
+                      <td style={{padding:"8px 10px",textAlign:"center"}}>{pl.supply_date||"-"}</td>
+                      <td style={{padding:"8px 10px",color:"#666",maxWidth:150,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{pl.memo||"-"}</td>
+                      <td style={{padding:"8px 10px",textAlign:"center"}}>
+                        <select value={pl.status} onChange={e=>updateStatus(pl.id,e.target.value)}
+                          style={{padding:"4px 8px",border:"1.5px solid #ddd",borderRadius:5,fontSize:11,
+                            background:statusBg[pl.status],color:statusColor[pl.status],fontWeight:700,cursor:"pointer"}}>
+                          {Object.entries(statusLabel).map(([v,l])=>(
+                            <option key={v} value={v}>{l}</option>
+                          ))}
+                        </select>
+                      </td>
+                      <td style={{padding:"8px 10px",textAlign:"center"}}>
+                        <button onClick={()=>deletePlan(pl.id)}
+                          style={{padding:"3px 8px",background:"#ef5350",color:"#fff",border:"none",borderRadius:4,cursor:"pointer",fontSize:11}}>🗑</button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── PM 승인 대기함: MANAGER의 수정/삭제 요청 검토 ──
+function ApprovalModal({products, tierConfig, onApproveEdit, onRejectEdit, onApproveDelete, onRejectDelete, onClose}){
+  const pending=products.filter(p=>p._pendingEdit||p._pendingDelete);
+  return (
+    <div style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.65)",zIndex:1400,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <div style={{background:"#fff",borderRadius:14,padding:26,width:"92%",maxWidth:760,maxHeight:"86vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,0.4)"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16}}>
+          <h3 style={{margin:0,fontSize:17,color:"#e65100"}}>⏳ 승인 대기 ({pending.length}건)</h3>
+          <button onClick={onClose} style={{border:"none",background:"none",fontSize:22,cursor:"pointer"}}>✕</button>
+        </div>
+        {pending.length===0&&<div style={{color:"#999",padding:"30px 0",textAlign:"center"}}>대기 중인 요청이 없습니다.</div>}
+        {pending.map(p=>(
+          <div key={p.id} style={{border:"1.5px solid #eee",borderRadius:10,padding:14,marginBottom:10,background:p._pendingDelete?"#ffebee":"#e3f2fd"}}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+              <div>
+                <span style={{fontWeight:800,color:"#0a2342"}}>{p.code}</span>
+                <span style={{marginLeft:8,color:"#555"}}>{p.description||""}</span>
+              </div>
+              <span style={{fontSize:11,fontWeight:800,padding:"2px 8px",borderRadius:5,
+                background:p._pendingDelete?"#ef5350":"#0288d1",color:"#fff"}}>
+                {p._pendingDelete?"🗑 삭제 요청":"✏ 수정 요청"} · {(p._pendingDelete||p._pendingEdit).by}
+              </span>
+            </div>
+            {p._pendingEdit&&(
+              <div style={{fontSize:12,color:"#555",marginBottom:10,background:"#fff",borderRadius:6,padding:"8px 10px"}}>
+                {Object.entries(p._pendingEdit.fields).filter(([k,v])=>!k.startsWith("_")&&p[k]!==v).map(([k,v])=>(
+                  <div key={k}><strong>{k}</strong>: {String(p[k]??"-")} → <strong style={{color:"#0288d1"}}>{String(v)}</strong></div>
+                ))}
+              </div>
+            )}
+            <div style={{display:"flex",gap:8,justifyContent:"flex-end"}}>
+              {p._pendingEdit&&(<>
+                <button onClick={()=>onRejectEdit(p.id)} style={{padding:"7px 14px",border:"1.5px solid #ccc",borderRadius:7,background:"#fff",cursor:"pointer",fontSize:12}}>거부</button>
+                <button onClick={()=>onApproveEdit(p.id)} style={{padding:"7px 14px",border:"none",borderRadius:7,background:"#2e7d32",color:"#fff",cursor:"pointer",fontWeight:700,fontSize:12}}>✅ 수정 승인</button>
+              </>)}
+              {p._pendingDelete&&(<>
+                <button onClick={()=>onRejectDelete(p.id)} style={{padding:"7px 14px",border:"1.5px solid #ccc",borderRadius:7,background:"#fff",cursor:"pointer",fontSize:12}}>거부(복원)</button>
+                <button onClick={()=>onApproveDelete(p.id)} style={{padding:"7px 14px",border:"none",borderRadius:7,background:"#c62828",color:"#fff",cursor:"pointer",fontWeight:700,fontSize:12}}>🗑 삭제 승인</button>
+              </>)}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── PM 전용: 직원/고객 이메일 등록 (3단계 권한 부여) ──
+function StaffModal({staffList, onAdd, onRemove, onUpdateRole, onClose}){
+  const [email,setEmail]=useState("");
+  const [staffRole,setStaffRole]=useState("MANAGER");
+  const [err,setErr]=useState("");
+  const loginUrl=(typeof location!=="undefined"?location.origin+location.pathname:"");
+  const submit=()=>{
+    const v=email.trim();
+    if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)){setErr("Please enter a valid email address.");return;}
+    onAdd(v,staffRole);
+    setEmail("");setErr("");
+  };
+  const mailBody=(e,r)=>{
+    return encodeURIComponent(
+      "Hello,\n\nYou have been granted access to the K-Food DB system.\n\n"+
+      "Permission: "+ROLES[r].label+" ("+ROLES[r].desc+")\n"+
+      "Login URL: "+loginUrl+"\n"+
+      "PIN: Please obtain the login PIN separately from the PM.\n\n"+
+      "Please obtain the login PIN separately from the PM.\n\nRegards"
+    );
+  };
+  return (
+    <div style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.65)",zIndex:1400,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <div style={{background:"#fff",borderRadius:14,padding:26,width:"92%",maxWidth:640,maxHeight:"86vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,0.4)"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16}}>
+          <h3 style={{margin:0,fontSize:17,color:"#6a1b9a"}}>👥 Register Employee / Customer</h3>
+          <button onClick={onClose} style={{border:"none",background:"none",fontSize:22,cursor:"pointer"}}>✕</button>
+        </div>
+        <div style={{background:"#f3e5f5",borderRadius:8,padding:"12px 14px",fontSize:12,color:"#555",marginBottom:16}}>
+          💡 Register an email and permission level. You can send an invitation containing the login URL. Share the PIN separately with the user.
+        </div>
+        <div style={{display:"flex",gap:8,marginBottom:8,flexWrap:"wrap"}}>
+          <input value={email} onChange={e=>{setEmail(e.target.value);setErr("");}} placeholder="employee@example.com"
+            style={{flex:1,minWidth:200,padding:"9px 12px",border:"1.5px solid #ccc",borderRadius:7,fontSize:13,outline:"none"}}/>
+          <select value={staffRole} onChange={e=>setStaffRole(e.target.value)}
+            style={{padding:"9px 12px",border:"1.5px solid #ccc",borderRadius:7,fontSize:13,background:"#fff"}}>
+            <option value="MANAGER">MANAGER — edit access, PM approval for deletion</option>
+            <option value="STAFF">STAFF — view only</option>
+            <option value="CUSTOMER">CUSTOMER — assigned price only</option>
+          </select>
+          <button onClick={submit} style={{padding:"9px 18px",background:"#6a1b9a",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700,fontSize:13}}>Register</button>
+        </div>
+        {err&&<div style={{color:"#c62828",fontSize:12,marginBottom:10}}>{err}</div>}
+        <table style={{width:"100%",borderCollapse:"collapse",marginTop:10}}>
+          <thead><tr style={{background:"#f5f5f5"}}>
+            <th style={{padding:"7px 10px",textAlign:"left",fontSize:11}}>Email</th>
+            <th style={{padding:"7px 10px",textAlign:"left",fontSize:11}}>Permission</th>
+            <th style={{padding:"7px 10px",textAlign:"left",fontSize:11}}>Status</th>
+            <th style={{padding:"7px 10px",textAlign:"left",fontSize:11}}>Registered</th>
+            <th style={{padding:"7px 10px",fontSize:11}}>Actions</th>
+          </tr></thead>
+          <tbody>
+            {staffList.length===0&&<tr><td colSpan={5} style={{padding:"20px",textAlign:"center",color:"#999",fontSize:12}}>No employees or customers registered yet.</td></tr>}
+            {staffList.map(p=>(
+              <tr key={p.id} style={{borderBottom:"1px solid #eee"}}>
+                <td style={{padding:"7px 10px",fontSize:12}}>{p._staff.email}</td>
+                <td style={{padding:"7px 10px",fontSize:12}}>
+                  <select value={p._staff.role} onChange={e=>onUpdateRole(p.id,e.target.value)} style={{border:"1px solid #ddd",borderRadius:5,padding:"4px 6px",fontSize:11,fontWeight:700}}>
+                    <option value="MANAGER">MANAGER</option><option value="STAFF">STAFF</option><option value="CUSTOMER">CUSTOMER</option>
+                  </select>
+                </td>
+                <td style={{padding:"7px 10px",fontSize:11}}><span style={{background:"#e8f5e9",color:"#2e7d32",borderRadius:10,padding:"3px 8px",fontWeight:700}}>Approved</span></td>
+                <td style={{padding:"7px 10px",fontSize:11,color:"#888"}}>{new Date(p._staff.at).toLocaleDateString()}</td>
+                <td style={{padding:"7px 10px",whiteSpace:"nowrap"}}>
+                  <a href={"mailto:"+p._staff.email+"?subject="+encodeURIComponent("[K-Food DB] Access Invitation")+"&body="+mailBody(p._staff.email,p._staff.role)}
+                    style={{fontSize:11,color:"#1565c0",textDecoration:"none",marginRight:10}}>✉ Send Invite</a>
+                  <button onClick={()=>onRemove(p.id)} style={{border:"none",background:"none",color:"#c62828",cursor:"pointer",fontSize:11}}>Remove</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// ── 고객 발송 리스트: 엑셀처럼 항목을 추가/삭제/수정해 커스텀 목록을 만들고 내보내는 화면 ──
+function CatalogModal({allProducts, selectedIds, catalogMeta, onToggle, onUpdateMeta, onClearAll, onClose}){
+  const [query,setQuery]=useState("");
+  const items=allProducts.filter(p=>selectedIds.has(p.id));
+  const q=query.trim().toLowerCase();
+  const searchResults=q?allProducts.filter(p=>!selectedIds.has(p.id)&&
+    ((p.code||"").toLowerCase().includes(q)||(p.description||"").toLowerCase().includes(q)||(p.category||"").toLowerCase().includes(q))
+  ).slice(0,8):[];
+
+  const exportCSV=()=>{
+    const cols=["code","category","description","spec","stock_status","price","qty","memo"];
+    const esc=v=>{v=String(v??"");return v.includes(",")||v.includes('"')?'"'+v.replace(/"/g,'""')+'"':v;};
+    const rows=[cols.join(","),...items.map(p=>{
+      const meta=catalogMeta[p.id]||{};
+      return [p.code,p.category||"",p.description||"",p.spec||"",(p.stock>0?"재고있음":"재고없음"),p.price_f||0,meta.qty||"",meta.memo||""].map(esc).join(",");
+    })];
+    const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["﻿"+rows.join("\n")],{type:"text/csv"}));
+    a.download="customer_catalog_"+new Date().toISOString().slice(0,10)+".csv";a.click();
+  };
+
+  const mailBody=()=>{
+    let body="안녕하세요,\n\n아래 상품 목록을 보내드립니다.\n\n";
+    items.forEach(p=>{
+      const meta=catalogMeta[p.id]||{};
+      body+="- "+p.code+" "+(p.description||"")+(p.spec?(" ("+p.spec+")"):"")+" : ₹"+(p.price_f||0)
+        +(p.stock>0?"":" [현재 재고 없음 - 문의 시 안내]")+(meta.qty?(" x"+meta.qty):"")+(meta.memo?(" — "+meta.memo):"")+"\n";
+    });
+    body+="\n감사합니다.";
+    return encodeURIComponent(body);
+  };
+
+  return (
+    <div style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.65)",zIndex:1400,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <div style={{background:"#fff",borderRadius:14,padding:26,width:"94%",maxWidth:880,maxHeight:"88vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,0.4)"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
+          <h3 style={{margin:0,fontSize:17,color:"#00838f"}}>📋 고객 발송 리스트 ({items.length}개)</h3>
+          <button onClick={onClose} style={{border:"none",background:"none",fontSize:22,cursor:"pointer"}}>✕</button>
+        </div>
+        <div style={{background:"#e0f7fa",borderRadius:8,padding:"10px 14px",fontSize:12,color:"#555",marginBottom:14}}>
+          💡 재고가 없는 품목도 자유롭게 추가할 수 있습니다. 수량·메모는 엑셀처럼 바로 입력해서 고객에게 보낼 목록을 만드세요.
+        </div>
+
+        <div style={{position:"relative",marginBottom:14}}>
+          <input value={query} onChange={e=>setQuery(e.target.value)} placeholder="🔍 코드·상품명으로 검색해서 추가..."
+            style={{width:"100%",padding:"9px 12px",border:"1.5px solid #ccc",borderRadius:8,fontSize:13,outline:"none",boxSizing:"border-box"}}/>
+          {searchResults.length>0&&(
+            <div style={{position:"absolute",top:"100%",left:0,right:0,background:"#fff",border:"1.5px solid #ddd",borderRadius:8,marginTop:4,zIndex:10,maxHeight:220,overflowY:"auto",boxShadow:"0 8px 24px rgba(0,0,0,0.15)"}}>
+              {searchResults.map(p=>(
+                <div key={p.id} onClick={()=>{onToggle(p.id);setQuery("");}}
+                  style={{padding:"8px 12px",cursor:"pointer",borderBottom:"1px solid #f0f0f0",fontSize:12,display:"flex",justifyContent:"space-between"}}
+                  onMouseDown={e=>e.preventDefault()}>
+                  <span><strong>{p.code}</strong> — {p.description}</span>
+                  <span style={{color:p.stock>0?"#2e7d32":"#c62828"}}>{p.stock>0?"재고있음":"재고없음"}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div style={{overflowX:"auto"}}>
+          <table style={{width:"100%",borderCollapse:"collapse",fontSize:12}}>
+            <thead><tr style={{background:"#f5f5f5"}}>
+              <th style={{padding:"7px 8px",textAlign:"left"}}>Code</th>
+              <th style={{padding:"7px 8px",textAlign:"left"}}>상품명</th>
+              <th style={{padding:"7px 8px",textAlign:"center"}}>재고</th>
+              <th style={{padding:"7px 8px",textAlign:"right"}}>가격 ₹</th>
+              <th style={{padding:"7px 8px",textAlign:"center",width:70}}>수량</th>
+              <th style={{padding:"7px 8px",textAlign:"left",width:160}}>메모</th>
+              <th style={{padding:"7px 8px"}}></th>
+            </tr></thead>
+            <tbody>
+              {items.length===0&&<tr><td colSpan={7} style={{padding:24,textAlign:"center",color:"#999"}}>위 검색창에서 상품을 추가해 주세요.</td></tr>}
+              {items.map(p=>{
+                const meta=catalogMeta[p.id]||{};
+                return (
+                  <tr key={p.id} style={{borderBottom:"1px solid #eee"}}>
+                    <td style={{padding:"6px 8px",fontWeight:700,color:"#0a2342"}}>{p.code}</td>
+                    <td style={{padding:"6px 8px"}}>{p.description}{p.spec?<span style={{color:"#999"}}> ({p.spec})</span>:null}</td>
+                    <td style={{padding:"6px 8px",textAlign:"center"}}>
+                      <span style={{fontSize:10,fontWeight:700,padding:"2px 6px",borderRadius:4,
+                        background:p.stock>0?"#e8f5e9":"#ffebee",color:p.stock>0?"#2e7d32":"#c62828"}}>
+                        {p.stock>0?"재고있음":"재고없음"}
+                      </span>
+                    </td>
+                    <td style={{padding:"6px 8px",textAlign:"right",fontWeight:700,color:"#c41e3a"}}>{fmtINR(p.price_f)}</td>
+                    <td style={{padding:"4px 6px"}}>
+                      <input value={meta.qty||""} onChange={e=>onUpdateMeta(p.id,{qty:e.target.value})}
+                        style={{width:"100%",padding:"5px 6px",border:"1px solid #ddd",borderRadius:5,fontSize:12,boxSizing:"border-box"}}/>
+                    </td>
+                    <td style={{padding:"4px 6px"}}>
+                      <input value={meta.memo||""} onChange={e=>onUpdateMeta(p.id,{memo:e.target.value})} placeholder="예: 10월 입고예정"
+                        style={{width:"100%",padding:"5px 6px",border:"1px solid #ddd",borderRadius:5,fontSize:12,boxSizing:"border-box"}}/>
+                    </td>
+                    <td style={{padding:"6px 8px",textAlign:"center"}}>
+                      <button onClick={()=>onToggle(p.id)} style={{border:"none",background:"none",color:"#c62828",cursor:"pointer",fontSize:14}}>✕</button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        <div style={{display:"flex",gap:10,justifyContent:"space-between",marginTop:18,flexWrap:"wrap"}}>
+          <button onClick={onClearAll} style={{padding:"9px 16px",border:"1.5px solid #ccc",borderRadius:7,background:"#fff",cursor:"pointer",fontSize:12,color:"#c62828"}}>전체 비우기</button>
+          <div style={{display:"flex",gap:8}}>
+            <a href={"mailto:?subject="+encodeURIComponent("[K-Food DB] 상품 안내")+"&body="+mailBody()}
+              style={{padding:"9px 18px",border:"1.5px solid #00838f",borderRadius:7,background:"#fff",color:"#00838f",cursor:"pointer",fontSize:12,fontWeight:700,textDecoration:"none",display:"inline-flex",alignItems:"center"}}>
+              ✉️ 메일로 보내기
+            </a>
+            <button onClick={exportCSV} style={{padding:"9px 18px",background:"#00838f",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700,fontSize:12}}>📥 CSV로 내보내기</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── 가격 변동 요약: 컨테이너 입고 등으로 원가/공급가가 바뀐 상품을 한 번에 모아 보여주고,
+// 두 시점을 골라 그 사이의 증감을 CSV로 뽑아볼 수 있는 화면 (ecount에는 없는, 이 앱만의 핵심 기능) ──
+function PriceChangeSummaryModal({products, priceHistory, onClose}){
+  const [tab,setTab]=useState("recent"); // recent | period
+  const [fromDate,setFromDate]=useState(()=>{const d=new Date();d.setMonth(d.getMonth()-3);return d.toISOString().slice(0,10);});
+  const [toDate,setToDate]=useState(()=>new Date().toISOString().slice(0,10));
+  const fmtDate=d=>d?d.slice(0,10):"-";
+  const fmtP=v=>"₹"+(v||0).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2});
+
+  const prodMap=useMemo(()=>{const m={};products.forEach(p=>{if(!p._staff)m[p.code]=p;});return m;},[products]);
+  const byCode=useMemo(()=>{
+    const map={};
+    priceHistory.forEach(h=>{(map[h.code]=map[h.code]||[]).push(h);});
+    Object.values(map).forEach(arr=>arr.sort((a,b)=>new Date(b.date)-new Date(a.date)));
+    return map;
+  },[priceHistory]);
+
+  const diffOf=(cur,prev)=>{
+    if(prev==null||prev===0||cur==null) return null;
+    const d=cur-prev;
+    return {d, pct:(d/prev)*100, up:d>0};
+  };
+  const DiffTag=({r})=>{
+    if(!r||r.d===0) return <span style={{fontSize:10,color:"#aaa"}}>-</span>;
+    return <span style={{fontSize:11,fontWeight:700,padding:"1px 6px",borderRadius:4,
+      background:r.up?"#ffebee":"#e8f5e9",color:r.up?"#c62828":"#2e7d32"}}>
+      {r.up?"▲":"▼"}{Math.abs(r.pct).toFixed(1)}%
+    </span>;
+  };
+
+  // 최근 변동: 각 상품의 최신 이력 vs 직전 이력
+  const recentChanges=useMemo(()=>{
+    const rows=[];
+    Object.keys(byCode).forEach(code=>{
+      const hist=byCode[code];
+      if(hist.length<2) return;
+      const [cur,prev]=hist;
+      const costDiff=diffOf(cur.cost_price,prev.cost_price);
+      const priceDiff=diffOf(cur.price_f,prev.price_f);
+      if((costDiff&&costDiff.d!==0)||(priceDiff&&priceDiff.d!==0)){
+        rows.push({code,desc:prodMap[code]?.description||"(삭제된 상품)",date:cur.date,cur,prev,costDiff,priceDiff});
+      }
+    });
+    return rows.sort((a,b)=>Math.max(Math.abs(b.costDiff?.pct||0),Math.abs(b.priceDiff?.pct||0))
+      -Math.max(Math.abs(a.costDiff?.pct||0),Math.abs(a.priceDiff?.pct||0)));
+  },[byCode,prodMap]);
+
+  // 기간별 비교: 각 날짜 이하에서 가장 가까운 이력을 찾아 비교
+  const findNearest=(hist,dateStr)=>{
+    const target=new Date(dateStr).getTime();
+    let best=null,bestGap=Infinity;
+    hist.forEach(h=>{
+      const t=new Date(h.date).getTime();
+      if(t<=target&&(target-t)<bestGap){bestGap=target-t;best=h;}
+    });
+    if(!best&&hist.length) best=hist[hist.length-1];
+    return best;
+  };
+  const periodChanges=useMemo(()=>{
+    const rows=[];
+    Object.keys(byCode).forEach(code=>{
+      const hist=byCode[code];
+      const fromE=findNearest(hist,fromDate);
+      const toE=findNearest(hist,toDate);
+      if(!fromE||!toE||fromE.id===toE.id) return;
+      const costDiff=diffOf(toE.cost_price,fromE.cost_price);
+      const priceDiff=diffOf(toE.price_f,fromE.price_f);
+      if((costDiff&&costDiff.d!==0)||(priceDiff&&priceDiff.d!==0)){
+        rows.push({code,desc:prodMap[code]?.description||"(삭제된 상품)",fromE,toE,costDiff,priceDiff});
+      }
+    });
+    return rows.sort((a,b)=>Math.max(Math.abs(b.costDiff?.pct||0),Math.abs(b.priceDiff?.pct||0))
+      -Math.max(Math.abs(a.costDiff?.pct||0),Math.abs(a.priceDiff?.pct||0)));
+  },[byCode,fromDate,toDate,prodMap]);
+
+  const exportPeriodCSV=()=>{
+    const cols=["code","description","from_date","from_cost","from_price_f","to_date","to_cost","to_price_f","cost_change_pct","price_change_pct"];
+    const esc=v=>{v=String(v??"");return v.includes(",")||v.includes('"')?'"'+v.replace(/"/g,'""')+'"':v;};
+    const rows=[cols.join(","),...periodChanges.map(r=>[
+      r.code,r.desc,fmtDate(r.fromE.date),r.fromE.cost_price||0,r.fromE.price_f||0,
+      fmtDate(r.toE.date),r.toE.cost_price||0,r.toE.price_f||0,
+      r.costDiff?r.costDiff.pct.toFixed(1):"",r.priceDiff?r.priceDiff.pct.toFixed(1):""
+    ].map(esc).join(","))];
+    const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["﻿"+rows.join("\n")],{type:"text/csv"}));
+    a.download="price_change_"+fromDate+"_to_"+toDate+".csv";a.click();
+  };
+
+  const rows = tab==="recent" ? recentChanges : periodChanges;
+
+  return (
+    <div style={{position:"fixed",top:0,left:0,right:0,bottom:0,background:"rgba(0,0,0,0.65)",zIndex:1350,display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <div style={{background:"#fff",borderRadius:14,width:"97%",maxWidth:1100,maxHeight:"92vh",overflowY:"auto",boxShadow:"0 20px 60px rgba(0,0,0,0.4)"}}>
+        <div style={{background:"linear-gradient(135deg,#1a237e,#283593)",padding:"16px 24px",display:"flex",justifyContent:"space-between",alignItems:"center",borderRadius:"14px 14px 0 0",flexShrink:0}}>
+          <div>
+            <div style={{color:"#fff",fontSize:16,fontWeight:800}}>📈 가격 변동 요약</div>
+            <div style={{color:"rgba(255,255,255,0.7)",fontSize:12,marginTop:2}}>원가·공급가가 바뀐 상품만 모아서 증감을 한눈에 확인</div>
+          </div>
+          <button onClick={onClose} style={{background:"rgba(255,255,255,0.15)",border:"none",color:"#fff",fontSize:18,borderRadius:8,width:32,height:32,cursor:"pointer"}}>✕</button>
+        </div>
+
+        <div style={{padding:20}}>
+          <div style={{display:"flex",gap:8,marginBottom:16}}>
+            <button onClick={()=>setTab("recent")} style={{padding:"8px 16px",borderRadius:7,border:"1.5px solid "+(tab==="recent"?"#1a237e":"#ddd"),
+              background:tab==="recent"?"#1a237e":"#fff",color:tab==="recent"?"#fff":"#333",cursor:"pointer",fontWeight:700,fontSize:12}}>
+              🕐 최근 변동 ({recentChanges.length})
+            </button>
+            <button onClick={()=>setTab("period")} style={{padding:"8px 16px",borderRadius:7,border:"1.5px solid "+(tab==="period"?"#1a237e":"#ddd"),
+              background:tab==="period"?"#1a237e":"#fff",color:tab==="period"?"#fff":"#333",cursor:"pointer",fontWeight:700,fontSize:12}}>
+              📅 기간별 비교
+            </button>
+          </div>
+
+          {tab==="period"&&(
+            <div style={{display:"flex",gap:10,alignItems:"flex-end",marginBottom:16,background:"#f8f9ff",padding:14,borderRadius:10,border:"1.5px solid #e0e0ff",flexWrap:"wrap"}}>
+              <div>
+                <label style={{fontSize:11,fontWeight:700,display:"block",marginBottom:3}}>시작일 (예: 지난 입고일)</label>
+                <input type="date" value={fromDate} onChange={e=>setFromDate(e.target.value)}
+                  style={{padding:"7px 10px",border:"1.5px solid #ccc",borderRadius:6,fontSize:13}}/>
+              </div>
+              <div>
+                <label style={{fontSize:11,fontWeight:700,display:"block",marginBottom:3}}>종료일 (예: 오늘)</label>
+                <input type="date" value={toDate} onChange={e=>setToDate(e.target.value)}
+                  style={{padding:"7px 10px",border:"1.5px solid #ccc",borderRadius:6,fontSize:13}}/>
+              </div>
+              <button onClick={exportPeriodCSV} style={{padding:"8px 16px",background:"#1a237e",color:"#fff",border:"none",borderRadius:7,cursor:"pointer",fontWeight:700,fontSize:12}}>
+                📥 CSV로 내보내기
+              </button>
+              <span style={{fontSize:11,color:"#888"}}>각 날짜 이전 가장 최근 기록 기준으로 비교합니다.</span>
+            </div>
+          )}
+
+          {rows.length===0?(
+            <div style={{textAlign:"center",padding:40,color:"#aaa"}}>
+              <div style={{fontSize:36,marginBottom:12}}>📋</div>
+              <div>{tab==="recent"?"최근 가격이 변동된 상품이 없습니다.":"선택하신 기간 사이에 가격이 변동된 상품이 없습니다."}</div>
+            </div>
+          ):(
+            <div style={{overflowX:"auto"}}>
+              <table style={{width:"100%",fontSize:12,borderCollapse:"collapse"}}>
+                <thead><tr style={{background:"#1a237e",color:"#fff"}}>
+                  {["코드","상품명",tab==="recent"?"변동일":"기간",
+                    "원가(전)","원가(후)","원가 증감",
+                    "공급가(전)","공급가(후)","공급가 증감"].map(h=>(
+                    <th key={h} style={{padding:"9px 10px",textAlign:"center",whiteSpace:"nowrap"}}>{h}</th>
+                  ))}
+                </tr></thead>
+                <tbody>
+                  {rows.map(r=>{
+                    const fromE = tab==="recent" ? r.prev : r.fromE;
+                    const toE = tab==="recent" ? r.cur : r.toE;
+                    return (
+                      <tr key={r.code} style={{borderBottom:"1px solid #eee"}}>
+                        <td style={{padding:"8px 10px",fontWeight:700,color:"#1a237e"}}>{r.code}</td>
+                        <td style={{padding:"8px 10px",maxWidth:200,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{r.desc}</td>
+                        <td style={{padding:"8px 10px",textAlign:"center",fontSize:11,color:"#666",whiteSpace:"nowrap"}}>
+                          {tab==="recent"?fmtDate(r.date):fmtDate(fromE.date)+" → "+fmtDate(toE.date)}
+                        </td>
+                        <td style={{padding:"8px 10px",textAlign:"right"}}>{fmtP(fromE.cost_price)}</td>
+                        <td style={{padding:"8px 10px",textAlign:"right",fontWeight:700}}>{fmtP(toE.cost_price)}</td>
+                        <td style={{padding:"8px 10px",textAlign:"center"}}><DiffTag r={r.costDiff}/></td>
+                        <td style={{padding:"8px 10px",textAlign:"right"}}>{fmtP(fromE.price_f)}</td>
+                        <td style={{padding:"8px 10px",textAlign:"right",fontWeight:700}}>{fmtP(toE.price_f)}</td>
+                        <td style={{padding:"8px 10px",textAlign:"center"}}><DiffTag r={r.priceDiff}/></td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Main App ─────────────────────────────────────────
+function App(){
+  const [role,setRole]=useState(null);
+  const [products,setProducts]=useState([]);
+  const [customFields,setCustomFields]=useState(()=>{try{return JSON.parse(localStorage.getItem(SK.customFields)||"[]");}catch{return [];}});
+  const [roleViews,setRoleViews]=useState(()=>{try{return JSON.parse(localStorage.getItem(SK.roleViews)||JSON.stringify(DEFAULT_ROLE_VIEWS));}catch{return DEFAULT_ROLE_VIEWS;}});
+  const [buttonPermissions,setButtonPermissions]=useState(()=>{try{return JSON.parse(localStorage.getItem("kfooddb_button_permissions")||JSON.stringify(DEFAULT_BUTTON_PERMISSIONS));}catch{return DEFAULT_BUTTON_PERMISSIONS;}});
+  const [tierConfig,setTierConfig]=useState(()=>{try{return JSON.parse(localStorage.getItem(SK.tierConfig)||JSON.stringify(DEFAULT_TIER_CONFIG));}catch{return DEFAULT_TIER_CONFIG;}});
+  const [gradeMap,setGradeMap]=useState(()=>{try{return JSON.parse(localStorage.getItem(SK.gradeMap)||'{"CUSTOMER":"f"}');}catch{return {CUSTOMER:"f"};}});
+  const [showStaff,setShowStaff]=useState(false);
+  const [showCatalog,setShowCatalog]=useState(false);
+  const [selected,setSelected]=useState(()=>{try{return new Set(JSON.parse(localStorage.getItem("kfooddb_selected_ids")||"[]"));}catch{return new Set();}});
+  const [catalogMeta,setCatalogMeta]=useState(()=>{try{return JSON.parse(localStorage.getItem("kfooddb_catalog_meta")||"{}");}catch{return {};}});
+  const updateCatalogMeta=(id,patch)=>{
+    setCatalogMeta(prev=>{
+      const next={...prev,[id]:{...(prev[id]||{qty:"",memo:""}),...patch}};
+      localStorage.setItem("kfooddb_catalog_meta",JSON.stringify(next));
+      return next;
+    });
+  };
+  const toggleSelect=(id)=>{
+    setSelected(prev=>{
+      const next=new Set(prev);
+      if(next.has(id))next.delete(id);else next.add(id);
+      localStorage.setItem("kfooddb_selected_ids",JSON.stringify([...next]));
+      return next;
+    });
+  };
+  const toggleSelectAll=(rows,checked)=>{
+    setSelected(prev=>{
+      const next=new Set(prev);
+      rows.forEach(p=>{if(checked)next.add(p.id);else next.delete(p.id);});
+      localStorage.setItem("kfooddb_selected_ids",JSON.stringify([...next]));
+      return next;
+    });
+  };
+  const clearSelection=()=>{setSelected(new Set());localStorage.setItem("kfooddb_selected_ids","[]");};
+  const [search,setSearch]=useState("");
+  const [filterCat,setFilterCat]=useState("ALL");
+  const [filterStatus,setFilterStatus]=useState("ALL");
+  const [filterSync,setFilterSync]=useState("ALL");
+  const [sortKey,setSortKey]=useState("code");
+  const [sortAsc,setSortAsc]=useState(true);
+  const [page,setPage]=useState(1);
+  const PER_PAGE=25;
+  const [modal,setModal]=useState(null);
+  const [showPriceTier,setShowPriceTier]=useState(false);
+  const [showEcount,setShowEcount]=useState(false);
+  const [showCsvImport,setShowCsvImport]=useState(false);
+  const [showExportColumns,setShowExportColumns]=useState(false);
+  const [priceHistory,setPriceHistory]=useState(()=>{try{return JSON.parse(localStorage.getItem("kfooddb_price_history")||"[]");}catch{return [];}});
+  const [marginConfig,setMarginConfig]=useState(()=>{try{return JSON.parse(localStorage.getItem("kfooddb_margin_config")||"{}");} catch{return {};}});
+  const [historyProduct,setHistoryProduct]=useState(null);
+  const [autoPriceProduct,setAutoPriceProduct]=useState(null);
+  const [showSupplyPlan,setShowSupplyPlan]=useState(false);
+  const [showPriceChangeSummary,setShowPriceChangeSummary]=useState(false);
+  const [customColumnMode,setCustomColumnMode]=useState(null);
+  const [showFieldVisibility,setShowFieldVisibility]=useState(false);
+  const [showButtonPermissions,setShowButtonPermissions]=useState(false);
+
+  const [showApproval,setShowApproval]=useState(false);
+  const [loading,setLoading]=useState(false);
+  const [ecountPushLoading,setEcountPushLoading]=useState(false);
+  const [dbStatus,setDbStatus]=useState("");
+
+  useEffect(()=>{
+    if(!role) return;
+    (async()=>{
+      setLoading(true);
+      setDbStatus("DB 연결 중...");
+      try {
+        // Always prefer the server database so ECOUNT/CSV updates are visible.
+        const serverResponse=await fetch(API+"?action=products&role="+role);
+        if(serverResponse.ok){
+          const serverData=await serverResponse.json();
+          if(serverData.success&&Array.isArray(serverData.data)&&serverData.data.length>0){
+            const mig=migrateCategoryData(serverData.data);
+            setProducts(mig.data);
+            localStorage.setItem(SK.products,JSON.stringify(mig.data));
+            setDbStatus("✅ DB: "+mig.data.length+" items");
+            setLoading(false);
+            return;
+          }
+        }
+        // Fall back to localStorage only when the server is unavailable.
+        try{
+          const r=await window.storage.get(SK.products);const d=JSON.parse(r.value);
+          if(d&&d.length>0){
+            const mig=migrateCategoryData(d);
+            setProducts(mig.data);
+            localStorage.setItem(SK.products,JSON.stringify(mig.data));
+            setDbStatus("✅ localStorage: "+mig.data.length+"개");
+            setLoading(false);
+            if(mig.changed&&isMgr(role)){
+              fetch(API+"?action=save_products",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({products:mig.data})}).catch(()=>{});
+            }
+            return;
+          }
+        }catch{}
+        // Try API
+        const r=await fetch(API+"?action=products&role="+role);
+        if(r.ok){
+          const d=await r.json();
+          if(d.success&&d.data?.length>0){
+            const mig=migrateCategoryData(d.data);
+            setProducts(mig.data);
+            localStorage.setItem(SK.products,JSON.stringify(mig.data));
+            setDbStatus("✅ DB: "+mig.data.length+"개");
+            if(mig.changed&&isMgr(role)){
+              fetch(API+"?action=save_products",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({products:mig.data})}).catch(()=>{});
+            }
+          }
+        }
+        else setDbStatus("⚠️ API 연결 실패");
+      }catch(e){setDbStatus("⚠️ 오프라인 모드");}
+      setLoading(false);
+    })();
+  },[role]);
+
+  useEffect(()=>{
+    fetch(API+"?action=custom_fields").then(r=>r.json()).then(d=>{
+      if(d.success&&Array.isArray(d.data)){setCustomFields(d.data);localStorage.setItem(SK.customFields,JSON.stringify(d.data));}
+    }).catch(()=>{});
+  },[]);
+
+  useEffect(()=>{fetch(API+"?action=role_visibility").then(r=>r.json()).then(d=>{if(d.success&&d.data){setRoleViews(d.data);localStorage.setItem(SK.roleViews,JSON.stringify(d.data));}}).catch(()=>{});},[]);
+
+  const saveRoleViews=async(views)=>{
+    const r=await apiCall("save_role_visibility",{views});
+    if(!r.success){alert(r.error||"Visibility settings could not be saved");return;}
+    setRoleViews(r.data||views);localStorage.setItem(SK.roleViews,JSON.stringify(r.data||views));setShowFieldVisibility(false);alert("✅ Field visibility saved successfully.");
+  };
+  useEffect(()=>{fetch(API+"?action=button_permissions").then(r=>r.json()).then(d=>{if(d.success&&d.data){setButtonPermissions(d.data);localStorage.setItem("kfooddb_button_permissions",JSON.stringify(d.data));}}).catch(()=>{});},[]);
+  const saveButtonPermissions=async(permissions)=>{
+    const r=await apiCall("save_button_permissions",{permissions});
+    if(!r.success){alert(r.error||"Button permissions could not be saved");return;}
+    setButtonPermissions(r.data||permissions);localStorage.setItem("kfooddb_button_permissions",JSON.stringify(r.data||permissions));setShowButtonPermissions(false);alert("✅ Button permissions saved successfully.");
+  };
+
+  const saveCustomFields=async(fields)=>{
+    const wasAdd=customColumnMode==="add";
+    const oldKeys=new Set(customFields.map(f=>f.key));
+    const newKeys=new Set(fields.map(f=>f.key));
+    const removed=[...oldKeys].filter(k=>!newKeys.has(k));
+    const cleaned=removed.length?products.map(p=>{const n={...p};removed.forEach(k=>delete n[k]);return n;}):products;
+    const result=await apiCall("save_custom_fields",{fields});
+    if(!result.success){alert(result.error||"Columns save failed");return;}
+    setCustomFields(fields);localStorage.setItem(SK.customFields,JSON.stringify(fields));
+    if(removed.length)await saveProducts(cleaned);
+    setCustomColumnMode(null);
+    alert(wasAdd?"New column added successfully.":"Selected columns removed successfully.");
+  };
+
+  const savePriceHistory = (oldProds, newProds) => {
+    const priceFields = ["cost_price","price_a","price_b","price_c","price_d","price_e","price_f","gst_pct"];
+    const today = new Date().toISOString().slice(0,10);
+    const newEntries = [];
+    newProds.forEach(np => {
+      const op = oldProds.find(p=>p.id===np.id);
+      if(!op) {
+        // New product - record initial prices
+        newEntries.push({id:Date.now()+Math.random(),code:np.code,date:today,
+          cost_price:np.cost_price||0,price_a:np.price_a||0,price_b:np.price_b||0,
+          price_c:np.price_c||0,price_d:np.price_d||0,price_e:np.price_e||0,price_f:np.price_f||0,gst_pct:np.gst_pct||0});
+        return;
+      }
+      const changed = priceFields.some(f=>parseFloat(op[f]||0)!==parseFloat(np[f]||0));
+      if(changed) {
+        newEntries.push({id:Date.now()+Math.random(),code:np.code,date:today,
+          cost_price:np.cost_price||0,price_a:np.price_a||0,price_b:np.price_b||0,
+          price_c:np.price_c||0,price_d:np.price_d||0,price_e:np.price_e||0,price_f:np.price_f||0,gst_pct:np.gst_pct||0});
+      }
+    });
+    if(newEntries.length > 0) {
+      const oneYearAgo = new Date();
+      oneYearAgo.setFullYear(oneYearAgo.getFullYear()-1);
+      const updated = [...priceHistory, ...newEntries]
+        .filter(h=>new Date(h.date)>=oneYearAgo)
+        .sort((a,b)=>new Date(b.date)-new Date(a.date));
+      setPriceHistory(updated);
+      localStorage.setItem("kfooddb_price_history", JSON.stringify(updated));
+    }
+  };
+
+  const saveProducts=async(prods)=>{
+    savePriceHistory(products, prods);
+    setProducts(prods);
+    localStorage.setItem(SK.products,JSON.stringify(prods));
+    try{await fetch(API+"?action=save_products",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({products:prods})});}catch{}
+  };
+
+  const pushNewProductsToEcount=async()=>{
+    const firstApproval=window.confirm("Do you want to push new website data to ECOUNT?\n\nOnly products that are not already present in ECOUNT will be considered.");
+    if(!firstApproval)return;
+    const finalApproval=window.confirm("Are you sure? This step cannot be undone.\n\nExisting ECOUNT products will not be rewritten or duplicated. Only unmatched website products will be sent.");
+    if(!finalApproval)return;
+    let config={};
+    try{config=JSON.parse(localStorage.getItem("kfooddb_ecount")||"{}");}catch{}
+    if(!config.company_code||!config.api_key){
+      alert("Please save ECOUNT Company Code and API Key first from the ECOUNT settings.");
+      setShowEcount(true);
+      return;
+    }
+    setEcountPushLoading(true);
+    const result=await apiCall("ecount_push_products",{company_code:config.company_code,user_id:config.user_id||"BRICSKOREA",api_key:config.api_key,zone:config.zone||"AA",environment:"live"});
+    setEcountPushLoading(false);
+    if(result.success){
+      alert("✅ "+(result.message||"New products pushed to ECOUNT.")+"\nPushed: "+(result.pushed||0)+"\nSkipped (already in ECOUNT): "+(result.skipped_existing||0));
+      const fresh=await fetch(API+"?action=products&role=PM").then(r=>r.json()).catch(()=>null);
+      if(fresh?.success&&Array.isArray(fresh.data))setProducts(migrateCategoryData(fresh.data).data);
+    }else{
+      alert("❌ Push stopped. Nothing was marked as synced.\n"+(result.error||result.errors?.join("\n")||"ECOUNT rejected the request."));
+    }
+  };
+
+  const handleSave=async(formData)=>{
+    let updated;
+    if(modal.mode==="add"){updated=[...products,{...formData,id:Date.now()}];}
+    else{
+      if(!isMgr(role)){
+        updated=products.map(p=>p.id===formData.id?{...p,_pendingEdit:{fields:formData,by:role,at:Date.now()}}:p);
+        alert("수정 요청이 PM에게 전달되었습니다.");
+      }else updated=products.map(p=>p.id===formData.id?formData:p);
+    }
+    await saveProducts(updated);
+    setModal(null);
+  };
+
+  const handleDelete=async(id)=>{
+    if(!isPM(role)){
+      if(!window.confirm("삭제 요청을 PM에게 보내시겠습니까?"))return;
+      await saveProducts(products.map(p=>p.id===id?{...p,_pendingDelete:{by:role,at:Date.now()}}:p));
+      return;
+    }
+    if(!window.confirm("삭제하시겠습니까?"))return;
+    await saveProducts(products.filter(p=>p.id!==id));
+  };
+
+  // ── PM 승인: MANAGER의 수정/삭제 요청 처리 ──
+  const approveEdit=async(id)=>{
+    const updated=products.map(p=>{
+      if(p.id!==id||!p._pendingEdit)return p;
+      const {_pendingEdit,...rest}=p;
+      return {...rest,..._pendingEdit.fields};
+    });
+    await saveProducts(updated);
+  };
+  const rejectEdit=async(id)=>{
+    const updated=products.map(p=>{
+      if(p.id!==id)return p;
+      const {_pendingEdit,...rest}=p;
+      return rest;
+    });
+    await saveProducts(updated);
+  };
+  const approveDelete=async(id)=>{
+    await saveProducts(products.filter(p=>p.id!==id));
+  };
+  const rejectDelete=async(id)=>{
+    const updated=products.map(p=>{
+      if(p.id!==id)return p;
+      const {_pendingDelete,...rest}=p;
+      return rest;
+    });
+    await saveProducts(updated);
+  };
+
+  // ── PM 전용: 직원/고객 이메일 등록 ──
+  const staffList=useMemo(()=>products.filter(p=>p._staff).sort((a,b)=>(b._staff.at||0)-(a._staff.at||0)),[products]);
+  const addStaff=async(email,staffRole)=>{
+    const rec={id:Date.now()+Math.random(),code:"__STAFF__"+Date.now(),_staff:{email,role:staffRole,status:"approved",by:role,at:Date.now()}};
+    await saveProducts([...products,rec]);
+  };
+  const updateStaffRole=async(id,nextRole)=>{
+    await saveProducts(products.map(p=>p.id===id&&p._staff?{...p,_staff:{...p._staff,role:nextRole}}:p));
+  };
+  const removeStaff=async(id)=>{
+    if(!window.confirm("이 등록 정보를 삭제하시겠습니까? (PIN 자체는 변경되지 않습니다)"))return;
+    await saveProducts(products.filter(p=>p.id!==id));
+  };
+
+  const saveTierConfig=(tc,gm)=>{
+    setTierConfig(tc);setGradeMap(gm);
+    localStorage.setItem(SK.tierConfig,JSON.stringify(tc));
+    localStorage.setItem(SK.gradeMap,JSON.stringify(gm));
+  };
+
+  const filtered=useMemo(()=>{
+    let data=products.filter(p=>!isDeleted(p)&&!isStaff(p));
+    const q=search.toLowerCase();
+    if(q)data=data.filter(p=>(p.code||"").toLowerCase().includes(q)||(p.description||"").toLowerCase().includes(q)||(p.category||"").toLowerCase().includes(q)||(p.manufacturer||"").toLowerCase().includes(q));
+    if(filterCat!=="ALL")data=data.filter(p=>p.category===filterCat);
+    if(filterStatus!=="ALL")data=data.filter(p=>p.status===filterStatus);
+    if(filterSync!=="ALL")data=data.filter(p=>(p.sync_status||"not_synced")===filterSync);
+    return [...data].sort((a,b)=>{
+      const av=a[sortKey]||"",bv=b[sortKey]||"";
+      return sortAsc?String(av).localeCompare(String(bv),undefined,{numeric:true}):String(bv).localeCompare(String(av),undefined,{numeric:true});
+    });
+  },[products,search,filterCat,filterStatus,filterSync,sortKey,sortAsc]);
+
+  const totalPages=Math.ceil(filtered.length/PER_PAGE);
+  const paged=filtered.slice((page-1)*PER_PAGE,page*PER_PAGE);
+  const categories=useMemo(()=>[...new Set(products.filter(p=>!isStaff(p)&&!isDeleted(p)).map(p=>p.category).filter(Boolean))].sort(),[products]);
+  const pendingCount=products.filter(p=>p._pendingEdit||p._pendingDelete).length;
+  const productRows=products.filter(p=>!isDeleted(p)&&!isStaff(p));
+  const activeCount=productRows.filter(p=>(p.status||"active")==="active").length;
+  const stockCount=productRows.filter(p=>Number(p.stock||0)>0).length;
+  const websiteOnlyCount=productRows.filter(p=>p.sync_status==="pending_push"||!p.sync_status).length;
+  const myTier=role==="CUSTOMER"?(gradeMap.CUSTOMER||"f"):null;
+  const visibleKeys=new Set(roleViews[role]||DEFAULT_ROLE_VIEWS[role]||[]);
+  const fieldVisible=k=>role==="PM"||visibleKeys.has(k);
+  const buttonVisible=k=>role==="PM"||(buttonPermissions[role]||[]).includes(k);
+  const exportColumnOptions=useMemo(()=>{
+    const base=[
+      ["code","Code"],["category","Category"],["manufacturer","Manufacturer"],["description","Product Name"],
+      ["spec","Spec"],["supplier","Supplier"],["india_hs","HS Code"],["units","Units"],["stock","Stock"],
+      ["gst_pct","GST%"],["status","Status"]
+    ];
+    if(isMgr(role))base.push(["cost_price","Cost ₹"],...TIER_KEYS.map(t=>["price_"+t,tierConfig[t]?.label||"Price "+t.toUpperCase()]));
+    else if(myTier)base.push(["price_"+myTier,"Your Price"]);
+    customFields.forEach(f=>{if(!base.some(c=>c[0]===f.key))base.push([f.key,f.label]);});
+    return base.filter(([key])=>fieldVisible(key)).map(([key,label])=>({key,label}));
+  },[role,myTier,tierConfig,customFields,roleViews]);
+
+  const exportCSV=(selectedKeys=null)=>{
+    const cols=["code","category","manufacturer","description","spec","supplier","india_hs","units","stock","gst_pct","status"];
+    if(isMgr(role))cols.push("cost_price",...TIER_KEYS.map(t=>"price_"+t));
+    else if(myTier)cols.push("price_"+myTier);
+    customFields.forEach(f=>{if(!cols.includes(f.key))cols.push(f.key);});
+    const exportCols=(selectedKeys?cols.filter(k=>selectedKeys.includes(k)):cols).filter(fieldVisible);
+    const rows=[exportCols.join(","),...filtered.map(p=>exportCols.map(k=>{const v=p[k];if(v==null)return"";if(typeof v==="string"&&(v.includes(",")||v.includes("\"")))return`"${v.replace(/"/g,'""')}"`;return v;}).join(","))];
+    const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([rows.join("\n")],{type:"text/csv"}));
+    a.download="kfooddb_"+new Date().toISOString().slice(0,10)+".csv";a.click();
+  };
+
+
+
+  const saveMargins = (mc) => {
+    setMarginConfig(mc);
+    localStorage.setItem("kfooddb_margin_config", JSON.stringify(mc));
+    alert("마진율이 저장되었습니다.");
+  };
+  const applyAutoPrice = async (productId, priceResults) => {
+    const updated = products.map(p=>p.id===productId?{...p,...priceResults}:p);
+    await saveProducts(updated);
+    setAutoPriceProduct(null);
+    alert("✅ 가격이 적용되었습니다.");
+  };
+
+  const confirmCsvImport=async(rows)=>{
+    let added=0,modified=0;
+    const updated=[...products];
+    // Field mapping: support both old and new column names
+    const MAP={
+      "product_name":"description","prod_nm":"description","item_nm":"description",
+      "manufacturer_name":"manufacturer","mfr":"manufacturer",
+      "hs_code":"india_hs","india_hs_code":"india_hs",
+      "invoice":"cost_price","invoice_price":"cost_price","cost":"cost_price",
+      "mrp":"price_f","consumer_price":"price_f",
+      "unit":"units","unit_box":"units",
+      "container":"stock","stock_qty":"stock",
+    };
+    rows.forEach(row=>{
+      // Normalize field names
+      const normalized={};
+      Object.entries(row).forEach(([k,v])=>{
+        const mk=MAP[k]||k;
+        normalized[mk]=v;
+      });
+      const code=(normalized.code||"").trim();
+      if(!code)return;
+      const priceFields=["cost_price","price_a","price_b","price_c","price_d","price_e","price_f","gst_pct"];
+      const parsed={...normalized};
+      priceFields.forEach(k=>{if(parsed[k]!==undefined)parsed[k]=parseFloat(parsed[k])||0;});
+      const idx=updated.findIndex(p=>p.code===code);
+      if(idx>=0){updated[idx]={...updated[idx],...parsed};modified++;}
+      else{updated.push({id:Date.now()+Math.random(),...parsed});added++;}
+    });
+    await saveProducts(updated);
+    alert("✅ 완료: "+modified+"개 수정, "+added+"개 추가 (총 "+updated.length+"개)");
+  };
+
+  if(!role)return <LoginModal onLogin={r=>setRole(r)}/>;
+
+  const ri=ROLES[role];
+  const Btn=(bg,txt="#fff")=>({padding:"8px 14px",background:bg,color:txt,border:"none",borderRadius:7,cursor:"pointer",fontWeight:700,fontSize:12,whiteSpace:"nowrap"});
+
+  const visiblePriceCols=(role==="CUSTOMER"?[myTier]:TIER_KEYS).filter(t=>fieldVisible("price_"+t));
+
+  return (
+    <div style={{fontFamily:"'Segoe UI',sans-serif",minHeight:"100vh",background:"#f0f2f5"}}>
+      {/* Header */}
+      <div className="top-header" style={{background:"linear-gradient(135deg,#0a2342,#1a3a5c)",color:"#fff",padding:"0 16px",position:"sticky",top:0,zIndex:100,boxShadow:"0 4px 20px rgba(0,0,0,0.3)"}}>
+        <div style={{display:"flex",alignItems:"center",gap:12,height:60,flexWrap:"wrap"}}>
+          <div>
+            <div style={{fontSize:15,fontWeight:800}}>🇰🇷 K-Food DB</div>
+            <div style={{fontSize:10,opacity:0.7}}>{dbStatus||"Brics India Trade"}</div>
+          </div>
+          <div style={{flex:1}}/>
+          <div className="top-actions">
+            {buttonVisible("add")&&<button style={Btn("#27ae60")} onClick={()=>setModal({mode:"add",product:null})}>➕ Add</button>}
+            {isPM(role)&&<button style={Btn("#f57c00")} onClick={()=>setShowPriceTier(true)}>💰 Price Tiers</button>}
+            {isPM(role)&&<button style={Btn("#455a64")} onClick={()=>setShowFieldVisibility(true)}>👁 Field Visibility</button>}
+            {isPM(role)&&<button style={Btn("#546e7a")} onClick={()=>setShowButtonPermissions(true)}>🔐 Button Permissions</button>}
+            {buttonVisible("export")&&<button style={Btn("#1565c0")} onClick={()=>setShowExportColumns(true)}>📥 Export</button>}
+            {buttonVisible("import")&&<button style={Btn("#2e7d32")} onClick={()=>setShowCsvImport(true)}>📤 Import</button>}
+            {buttonVisible("ecount")&&<button style={Btn("#1565c0")} onClick={()=>setShowEcount(true)}>🔗 ECOUNT</button>}
+            {isPM(role)&&<button style={Btn(ecountPushLoading?"#9e9e9e":"#8e24aa")} onClick={pushNewProductsToEcount} disabled={ecountPushLoading}>{ecountPushLoading?"⏳ Pushing…":"⬆ Push to ECOUNT"}</button>}
+            {buttonVisible("supply_plan")&&<button style={Btn("#1b5e20")} onClick={()=>setShowSupplyPlan(true)}>📦 Supply Plan</button>}
+            {buttonVisible("price_change")&&<button style={Btn("#283593")} onClick={()=>setShowPriceChangeSummary(true)}>📈 Price Change Summary</button>}
+            {isPM(role)&&<button style={Btn("#6a1b9a")} onClick={()=>setShowStaff(true)}>👥 직원 관리</button>}
+            {buttonVisible("shipping")&&(
+              <button style={{...Btn("#00838f"),position:"relative"}} onClick={()=>setShowCatalog(true)}>
+                📋 Shipping List{selected.size>0&&<span style={{background:"#fff",color:"#00838f",borderRadius:10,padding:"1px 6px",fontSize:11,fontWeight:800,marginLeft:4}}>{selected.size}</span>}
+              </button>
+            )}
+            {isPM(role)&&pendingCount>0&&(
+              <button style={{...Btn("#e65100"),position:"relative"}} onClick={()=>setShowApproval(true)}>
+                ⏳ 승인 <span style={{background:"#fff",color:"#e65100",borderRadius:10,padding:"1px 6px",fontSize:11,fontWeight:800,marginLeft:4}}>{pendingCount}</span>
+              </button>
+            )}
+            <div style={{background:ri.bg,color:ri.color,borderRadius:8,padding:"5px 10px",fontSize:11,fontWeight:800,border:"1.5px solid "+ri.color}}>
+              👤 {ri.label}
+            </div>
+            <button style={Btn("#555")} onClick={()=>setRole(null)}>🚪</button>
+          </div>
+        </div>
+      </div>
+
+      {/* Grade Price Banner */}
+      {role==="CUSTOMER"&&myTier&&(
+        <div style={{background:"#e8f5e9",borderBottom:"2px solid #81c784",padding:"8px 16px",fontSize:13,color:"#2e7d32",fontWeight:600}}>
+          💰 적용 가격: <strong>{tierConfig[myTier]?.label}</strong> — {tierConfig[myTier]?.desc}
+        </div>
+      )}
+
+      <div className="summary-strip">
+        <div className="summary-card"><div className="summary-label">Total Products</div><div className="summary-value">{productRows.length.toLocaleString()}</div></div>
+        <div className="summary-card"><div className="summary-label">Active Products</div><div className="summary-value" style={{color:"#2e7d32"}}>{activeCount.toLocaleString()}</div></div>
+        <div className="summary-card"><div className="summary-label">In Stock</div><div className="summary-value" style={{color:"#1565c0"}}>{stockCount.toLocaleString()}</div></div>
+        <div className="summary-card"><div className="summary-label">Website Only</div><div className="summary-value" style={{color:"#e65100"}}>{websiteOnlyCount.toLocaleString()}</div></div>
+      </div>
+
+      {/* Filters */}
+      <div className="filter-bar" style={{background:"#fff",padding:"10px 16px",boxShadow:"0 2px 8px rgba(0,0,0,0.06)",display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
+        <input value={search} onChange={e=>{setSearch(e.target.value);setPage(1);}}
+          placeholder="🔍 코드·상품명·카테고리 검색"
+          style={{padding:"8px 12px",border:"1.5px solid #ddd",borderRadius:8,fontSize:13,minWidth:220,outline:"none"}}/>
+        <select value={filterCat} onChange={e=>{setFilterCat(e.target.value);setPage(1);}}
+          style={{padding:"8px 10px",border:"1.5px solid #ddd",borderRadius:8,fontSize:13,background:"#fff"}}>
+          <option value="ALL">전체 카테고리</option>
+          {categories.map(c=><option key={c} value={c}>{c}</option>)}
+        </select>
+        <select value={filterStatus} onChange={e=>{setFilterStatus(e.target.value);setPage(1);}}
+          style={{padding:"8px 10px",border:"1.5px solid #ddd",borderRadius:8,fontSize:13,background:"#fff"}}>
+          <option value="ALL">전체 Status</option>
+          <option value="active">Active</option><option value="stop">Stop</option><option value="close">Close</option>
+        </select>
+        <select value={filterSync} onChange={e=>{setFilterSync(e.target.value);setPage(1);}}
+          style={{padding:"8px 10px",border:"1.5px solid #ddd",borderRadius:8,fontSize:13,background:"#fff"}}>
+          <option value="ALL">All Sync Status</option>
+          <option value="synced">Synced</option><option value="pending_push">Website Only</option><option value="not_synced">Not Synced</option>
+        </select>
+        {(search||filterCat!=="ALL"||filterStatus!=="ALL"||filterSync!=="ALL")&&<button className="filter-reset" onClick={()=>{setSearch("");setFilterCat("ALL");setFilterStatus("ALL");setFilterSync("ALL");setPage(1);}}>Reset Filters</button>}
+        <span style={{fontSize:12,color:"#888",marginLeft:4}}>
+          {loading?"Loading…":filtered.length.toLocaleString()+" / "+productRows.length.toLocaleString()+" items"}
+        </span>
+        {isPM(role)&&<div style={{marginLeft:"auto",display:"flex",gap:6}}>
+          <button onClick={()=>setCustomColumnMode("add")} style={Btn("#27ae60")}>＋ Add Column</button>
+          <button onClick={()=>setCustomColumnMode("remove")} style={Btn("#d32f2f")}>− Remove Column</button>
+        </div>}
+      </div>
+
+      {/* Table */}
+      <div style={{padding:"12px 16px",overflowX:"auto"}}>
+        {loading?(
+          <div style={{textAlign:"center",padding:60,color:"#888",fontSize:16}}>⏳ 데이터 로딩 중...</div>
+        ):(
+          <table className="data-table" style={{width:"100%",background:"#fff",borderRadius:12,overflow:"hidden",boxShadow:"0 2px 16px rgba(0,0,0,0.08)",borderCollapse:"separate",borderSpacing:0}}>
+            <thead>
+              <tr style={{background:"linear-gradient(135deg,#0a2342,#1a3a5c)",color:"#fff"}}>
+                {isMgr(role)&&(
+                  <th style={{padding:"10px 8px",fontSize:11,textAlign:"center",borderRight:"1px solid rgba(255,255,255,0.15)"}}>
+                    <input type="checkbox" checked={paged.length>0&&paged.every(p=>selected.has(p.id))}
+                      onChange={e=>toggleSelectAll(paged,e.target.checked)} style={{cursor:"pointer"}}/>
+                  </th>
+                )}
+                {[["code","Code"],["category","Category"],["description","Product Name"],["spec","Spec"],["units","Units"]].filter(([k])=>fieldVisible(k)).map(([k,l])=>(
+                  <th key={k} style={{padding:"10px 10px",fontSize:11,textAlign:"left",cursor:"pointer",whiteSpace:"nowrap",borderRight:"1px solid rgba(255,255,255,0.15)"}}
+                    onClick={()=>{setSortKey(k);setSortAsc(sk=>k===sortKey?!sortAsc:true);}}>
+                    {l}{sortKey===k?(sortAsc?" ▲":" ▼"):""}
+                  </th>
+                ))}
+                {fieldVisible("stock")&&<th style={{padding:"10px",fontSize:11,textAlign:"center",whiteSpace:"nowrap",borderRight:"1px solid rgba(255,255,255,0.15)",cursor:"pointer"}}
+                  onClick={()=>{setSortKey("stock");setSortAsc(sk=>"stock"===sortKey?!sortAsc:true);}}>Stock{sortKey==="stock"?(sortAsc?" ▲":" ▼"):""}</th>}
+                {fieldVisible("gst_pct")&&<th style={{padding:"10px",fontSize:11,textAlign:"right",borderRight:"1px solid rgba(255,255,255,0.15)"}}>GST%</th>}
+                {fieldVisible("cost_price")&&<th style={{padding:"10px",fontSize:11,textAlign:"right",color:"#ffd54f",borderRight:"1px solid rgba(255,255,255,0.15)"}}>Cost ₹</th>}
+                {visiblePriceCols.filter(Boolean).map(t=>(
+                  <th key={t} style={{padding:"10px",fontSize:11,textAlign:"right",color:"#ffd54f",borderRight:"1px solid rgba(255,255,255,0.15)"}}>
+                    {role==="CUSTOMER"?"Your Price ₹":(tierConfig[t]?.label||"Price "+t.toUpperCase())+" ₹"}
+                  </th>
+                ))}
+                {customFields.filter(f=>fieldVisible(f.key)).map(f=><th key={f.key} style={{padding:"10px",fontSize:11,textAlign:"left",whiteSpace:"nowrap",borderRight:"1px solid rgba(255,255,255,0.15)"}}>{f.label}</th>)}
+                {fieldVisible("status")&&<th style={{padding:"10px",fontSize:11,textAlign:"center",borderRight:"1px solid rgba(255,255,255,0.15)"}}>Status</th>}
+                {isPM(role)&&<th style={{padding:"10px",fontSize:11,textAlign:"center",borderRight:"1px solid rgba(255,255,255,0.15)"}}>Sync</th>}
+                {isMgr(role)&&<th style={{padding:"10px",fontSize:11}}>Actions</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {paged.length===0?(
+                <tr><td colSpan={20} style={{padding:40,textAlign:"center",color:"#aaa",fontSize:15}}>
+                  {products.length===0?"데이터가 없습니다. 상품을 추가하거나 ecount에서 동기화하세요.":"검색 결과 없음"}
+                </td></tr>
+              ):paged.map((p,idx)=>(
+                <tr key={p.id} style={{background:p._pendingEdit||p._pendingDelete?"#fff8e1":selected.has(p.id)?"#e3f2fd":idx%2===0?"#fff":"#fafbfc",borderBottom:"1px solid #e8eaed"}}>
+                  {isMgr(role)&&(
+                    <td style={{padding:"8px 8px",textAlign:"center",borderRight:"1px solid #eee"}}>
+                      <input type="checkbox" checked={selected.has(p.id)} onChange={()=>toggleSelect(p.id)} style={{cursor:"pointer"}}/>
+                    </td>
+                  )}
+                  {fieldVisible("code")&&<td style={{padding:"8px 10px",fontSize:13,fontWeight:600,color:"#0a2342",borderRight:"1px solid #eee"}}>
+                    {(p._pendingEdit||p._pendingDelete)&&<span style={{fontSize:10,background:p._pendingEdit?"#0288d1":"#ef5350",color:"#fff",borderRadius:3,padding:"1px 5px",marginRight:4}}>{p._pendingEdit?"✏":"🗑"}</span>}
+                    {p.code}
+                  </td>}
+                  {fieldVisible("category")&&<td style={{padding:"8px 10px",fontSize:12,borderRight:"1px solid #eee"}}>
+                    {p.category?<span style={{background:"#eef2f7",color:"#37474f",borderRadius:5,padding:"2px 7px",fontSize:11,fontWeight:600}}>{p.category}</span>:"-"}
+                  </td>}
+                  {fieldVisible("description")&&<td style={{padding:"8px 10px",fontSize:12,maxWidth:220,borderRight:"1px solid #eee"}}>
+                    {p.description||"-"}
+                    {p.manufacturer&&<div style={{fontSize:10,color:"#999",marginTop:2}}>🏭 {p.manufacturer}</div>}
+                  </td>}
+                  {fieldVisible("spec")&&<td style={{padding:"8px 10px",fontSize:12,borderRight:"1px solid #eee"}}>{p.spec||"-"}</td>}
+                  {fieldVisible("units")&&<td style={{padding:"8px 10px",fontSize:12,textAlign:"center",borderRight:"1px solid #eee"}}>{p.units||"-"}</td>}
+                  {fieldVisible("stock")&&<td style={{padding:"8px 10px",fontSize:12,textAlign:"center",background:p.stock>0?"#f2f9f4":"#fdf2f2",fontWeight:700,color:p.stock>0?"#1b5e20":"#c62828",borderRight:"1px solid #eee"}}>{p.stock||0}</td>}
+                  {fieldVisible("gst_pct")&&<td style={{padding:"8px 10px",fontSize:12,textAlign:"right",background:"#fffaf0",borderRight:"1px solid #eee"}}>{p.gst_pct?Math.round(p.gst_pct*100)+"%":"-"}</td>}
+                  {fieldVisible("cost_price")&&<td style={{padding:"8px 10px",fontSize:12,textAlign:"right",color:"#e65100",fontWeight:600,background:"#fffaf0",borderRight:"1px solid #eee"}}>{fmtINR(p.cost_price)}</td>}
+                  {visiblePriceCols.filter(Boolean).map(t=>(
+                    <td key={t} style={{padding:"8px 10px",fontSize:13,textAlign:"right",color:"#c41e3a",fontWeight:700,background:"#fff6f6",borderRight:"1px solid #eee"}}>{fmtINR(p["price_"+t])}</td>
+                  ))}
+                  {customFields.filter(f=>fieldVisible(f.key)).map(f=><td key={f.key} style={{padding:"8px 10px",fontSize:12,borderRight:"1px solid #eee",whiteSpace:"nowrap"}}>{p[f.key]??"-"}</td>)}
+                  {fieldVisible("status")&&<td style={{padding:"8px 10px",textAlign:"center",borderRight:"1px solid #eee"}}>
+                    <span style={{fontSize:11,fontWeight:700,padding:"3px 8px",borderRadius:10,
+                      background:p.status==="active"?"#e8f5e9":p.status==="stop"?"#fff3e0":"#f3e5f5",
+                      color:p.status==="active"?"#2e7d32":p.status==="stop"?"#e65100":"#7b1fa2"}}>
+                      {p.status||"active"}
+                    </span>
+                  </td>}
+                  {isPM(role)&&<td style={{padding:"8px 10px",textAlign:"center",borderRight:"1px solid #eee"}}>{(()=>{const s=syncLabel(p);return <span title={p.sync_error||s[0]} style={{fontSize:10,fontWeight:700,padding:"3px 7px",borderRadius:10,background:s[1],color:s[2],whiteSpace:"nowrap"}}>{s[0]}</span>;})()}</td>}
+                  {isMgr(role)&&(
+                    <td style={{padding:"8px 10px",textAlign:"center",whiteSpace:"nowrap"}}>
+                      <button title="Price history" onClick={()=>setHistoryProduct(p)} style={{padding:"4px 8px",background:"#1a237e",color:"#fff",border:"none",borderRadius:5,cursor:"pointer",fontSize:11,fontWeight:700,marginRight:4}}>📊</button>
+                      <button title="Auto pricing" onClick={()=>setAutoPriceProduct(p)} style={{padding:"4px 8px",background:"#e65100",color:"#fff",border:"none",borderRadius:5,cursor:"pointer",fontSize:11,fontWeight:700,marginRight:4}}>🧮</button>
+                      <button title="Edit product" onClick={()=>setModal({mode:"edit",product:p})}
+                        style={{padding:"4px 10px",background:"#0288d1",color:"#fff",border:"none",borderRadius:5,cursor:"pointer",fontSize:11,fontWeight:700,marginRight:4}}>✏</button>
+                      <button title="Delete product" onClick={()=>handleDelete(p.id)}
+                        style={{padding:"4px 10px",background:"#ef5350",color:"#fff",border:"none",borderRadius:5,cursor:"pointer",fontSize:11,fontWeight:700}}>🗑</button>
+                    </td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {/* Pagination */}
+      {totalPages>1&&(
+        <div style={{display:"flex",justifyContent:"center",alignItems:"center",gap:6,padding:"0 0 20px"}}>
+          <button onClick={()=>setPage(1)} disabled={page===1} style={{padding:"6px 10px",border:"1px solid #ddd",borderRadius:6,cursor:"pointer",background:"#fff"}}>«</button>
+          <button onClick={()=>setPage(p=>Math.max(1,p-1))} disabled={page===1} style={{padding:"6px 10px",border:"1px solid #ddd",borderRadius:6,cursor:"pointer",background:"#fff"}}>‹</button>
+          <span style={{fontSize:13,color:"#666",padding:"0 8px"}}>Page {page} / {totalPages}</span>
+          <button onClick={()=>setPage(p=>Math.min(totalPages,p+1))} disabled={page===totalPages} style={{padding:"6px 10px",border:"1px solid #ddd",borderRadius:6,cursor:"pointer",background:"#fff"}}>›</button>
+          <button onClick={()=>setPage(totalPages)} disabled={page===totalPages} style={{padding:"6px 10px",border:"1px solid #ddd",borderRadius:6,cursor:"pointer",background:"#fff"}}>»</button>
+        </div>
+      )}
+
+      {/* Modals */}
+      {modal&&<ProductModal product={modal.product} mode={modal.mode} role={role}
+        tierConfig={tierConfig} customFields={customFields}
+        onSave={handleSave} onClose={()=>setModal(null)}/>}
+      {customColumnMode&&<CustomColumnsModal fields={customFields} mode={customColumnMode} onSave={saveCustomFields} onClose={()=>setCustomColumnMode(null)}/>}
+      {showExportColumns&&<ExportColumnsModal columns={exportColumnOptions} onExport={(keys)=>{exportCSV(keys);setShowExportColumns(false);}} onClose={()=>setShowExportColumns(false)}/>}
+      {showPriceTier&&<PriceTierModal tierConfig={tierConfig} gradeMap={gradeMap}
+        onSave={saveTierConfig} onClose={()=>setShowPriceTier(false)}/>}
+      {showFieldVisibility&&<FieldVisibilityModal views={roleViews} customFields={customFields} onSave={saveRoleViews} onClose={()=>setShowFieldVisibility(false)}/>}
+      {showButtonPermissions&&<ButtonPermissionsModal permissions={buttonPermissions} onSave={saveButtonPermissions} onClose={()=>setShowButtonPermissions(false)}/>}
+      {showEcount&&<EcountModal onClose={()=>setShowEcount(false)} onProductsRefresh={async()=>{
+        const r=await fetch(API+"?action=products&role="+role);
+        if(!r.ok)return;
+        const d=await r.json();
+        if(d.success&&Array.isArray(d.data)){
+          const mig=migrateCategoryData(d.data);
+          setProducts(mig.data);
+          localStorage.setItem(SK.products,JSON.stringify(mig.data));
+          setDbStatus("✅ ECOUNT sync: "+mig.data.length+" items");
+        }
+      }}/>}
+      {showCsvImport&&<CsvImportModal onConfirm={confirmCsvImport} onClose={()=>setShowCsvImport(false)}/>}
+      {historyProduct&&<PriceHistoryModal product={historyProduct} history={priceHistory} onClose={()=>setHistoryProduct(null)}/>}
+      {autoPriceProduct&&<AutoPriceModal product={autoPriceProduct} tierConfig={tierConfig} marginConfig={marginConfig}
+        onApply={(r)=>applyAutoPrice(autoPriceProduct.id,r)} onSaveMargins={saveMargins} onClose={()=>setAutoPriceProduct(null)}/>}
+      {showSupplyPlan&&<SupplyPlanModal products={products.filter(p=>!isStaff(p)&&!isDeleted(p))} tierConfig={tierConfig} gradeMap={gradeMap} onClose={()=>setShowSupplyPlan(false)}/>}
+      {showApproval&&<ApprovalModal products={products} tierConfig={tierConfig}
+        onApproveEdit={approveEdit} onRejectEdit={rejectEdit}
+        onApproveDelete={approveDelete} onRejectDelete={rejectDelete}
+        onClose={()=>setShowApproval(false)}/>}
+      {showStaff&&<StaffModal staffList={staffList} onAdd={addStaff} onRemove={removeStaff} onUpdateRole={updateStaffRole} onClose={()=>setShowStaff(false)}/>}
+      {showCatalog&&<CatalogModal allProducts={products.filter(p=>!isStaff(p)&&!isDeleted(p))} selectedIds={selected}
+        catalogMeta={catalogMeta} onToggle={toggleSelect} onUpdateMeta={updateCatalogMeta}
+        onClearAll={clearSelection} onClose={()=>setShowCatalog(false)}/>}
+      {showPriceChangeSummary&&<PriceChangeSummaryModal products={products} priceHistory={priceHistory}
+        onClose={()=>setShowPriceChangeSummary(false)}/>}
+    </div>
+  );
+}
+
+// localStorage shim
+window.storage={
+  get:async(k)=>{const v=localStorage.getItem(k);if(v===null)throw new Error("not found");return{key:k,value:v};},
+  set:async(k,v)=>{localStorage.setItem(k,v);return{key:k,value:v};},
+};
+
+const root=ReactDOM.createRoot(document.getElementById("root"));
+root.render(<App/>);
+</script>
+</body>
+</html>
