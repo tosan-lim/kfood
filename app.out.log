@@ -1,0 +1,6 @@
+◇ injected env (7) from .env // tip: ⌁ auth for agents [www.vestauth.com]
+◇ injected env (29) from backend\.env // tip: ⌘ override existing { override: true }
+✓ Running next.config.ts took 69ms
+K-CUBE single-domain app running on port 4000
+Frontend: /
+API: /api/v1
