@@ -1,0 +1,13 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const express_1 = require("express");
+const auth_1 = require("../middleware/auth");
+const engagementController_1 = require("../controllers/engagementController");
+const router = (0, express_1.Router)();
+router.post('/uploads', (0, auth_1.requireAuth)(), engagementController_1.createContentUpload);
+router.get('/uploads/me', (0, auth_1.requireAuth)(), engagementController_1.listMyUploads);
+router.post('/lessons/complete', (0, auth_1.requireAuth)(), engagementController_1.completeLesson);
+router.post('/kfood/click', (0, auth_1.requireAuth)(), engagementController_1.trackKFoodClick);
+router.post('/kfood/purchase-claim', (0, auth_1.requireAuth)(), engagementController_1.claimKFoodPurchase);
+router.post('/learning/course-action', (0, auth_1.requireAuth)(), engagementController_1.trackLearningCourseAction);
+exports.default = router;

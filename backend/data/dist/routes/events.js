@@ -1,0 +1,14 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const express_1 = require("express");
+const auth_1 = require("../middleware/auth");
+const eventController_1 = require("../controllers/eventController");
+const router = (0, express_1.Router)();
+router.get('/', eventController_1.listEvents);
+router.get('/mine', (0, auth_1.requireAuth)(), eventController_1.listMyRsvps);
+router.get('/:id/access', (0, auth_1.requireAuth)(), eventController_1.getEventAccess);
+router.get('/:slug', eventController_1.getEventBySlug);
+router.post('/:id/rsvp', (0, auth_1.requireAuth)(), eventController_1.rsvpEvent);
+router.delete('/:id/rsvp', (0, auth_1.requireAuth)(), eventController_1.cancelRsvp);
+router.post('/:id/check-in', (0, auth_1.requireAuth)(['admin']), (0, auth_1.requireAdminScope)(['events']), eventController_1.checkInEvent);
+exports.default = router;

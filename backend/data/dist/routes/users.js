@@ -1,0 +1,14 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const express_1 = require("express");
+const auth_1 = require("../middleware/auth");
+const userController_1 = require("../controllers/userController");
+const router = (0, express_1.Router)();
+router.get('/', (0, auth_1.requireAuth)(['admin', 'manager']), (0, auth_1.requireAdminScope)(['user_management']), userController_1.listUsers);
+router.get('/profile', (0, auth_1.requireAuth)(), userController_1.getUserProfile);
+router.get('/points-wallet', (0, auth_1.requireAuth)(), userController_1.getPointsWallet);
+router.patch('/profile', (0, auth_1.requireAuth)(), userController_1.updateOwnProfile);
+router.patch('/profile/password', (0, auth_1.requireAuth)(), userController_1.changeOwnPassword);
+router.patch('/:id', (0, auth_1.requireAuth)(['admin']), (0, auth_1.requireAdminScope)(['user_management']), userController_1.updateUser);
+router.delete('/:id', (0, auth_1.requireAuth)(['admin']), (0, auth_1.requireAdminScope)(['user_management']), userController_1.deleteUser);
+exports.default = router;

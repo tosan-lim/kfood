@@ -1,0 +1,10 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const express_1 = require("express");
+const productMediaController_1 = require("../controllers/productMediaController");
+const shopController_1 = require("../controllers/shopController");
+const router = (0, express_1.Router)();
+router.get('/media/:filename', productMediaController_1.serveProductMedia);
+router.get('/products', shopController_1.listPublicShopProducts);
+router.get('/products/:slug', shopController_1.getPublicShopProduct);
+exports.default = router;
